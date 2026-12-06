@@ -1,6 +1,16 @@
 {
 	"$schema": "https://turbo.build/schema.json",
-	"globalPassThroughEnv": ["THINKRAIL_*", "PI_CODING_AGENT_DIR"],
+	"globalPassThroughEnv": [
+		"THINKRAIL_*",
+		"PI_CODING_AGENT_DIR",
+		"ELECTROBUN_HUTCH_BINARY",
+		"HUTCH_ELECTROBUN_DEVKIT_ROOT",
+		"HUTCH_HOME",
+		"HUTCH_RUNTIME",
+		"COTTONTAIL_BINARY",
+		"DASH_RELEASE_OFFLINE",
+		"LD_LIBRARY_PATH"
+	],
 	"globalDependencies": ["patches/**"],
 	"tasks": {
 		"build": {

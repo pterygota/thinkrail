@@ -14,8 +14,10 @@ export function resolveBunExecutable(env: NodeJS.ProcessEnv = process.env): stri
 	return executable;
 }
 
-export function hermeticE2ePath(fakeBinDir: string): string {
-	return [fakeBinDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
+export function hermeticE2ePath(fakeBinDir: string, env: NodeJS.ProcessEnv = process.env): string {
+	const systemPath =
+		env.THINKRAIL_E2E_SYSTEM_PATH || ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
+	return [fakeBinDir, systemPath].join(delimiter);
 }
 
 export function hermeticE2eShell(fakeBinDir: string): string {

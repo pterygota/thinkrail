@@ -204,6 +204,21 @@ manually or reinstalled with the script.
 
 </details>
 
+### Nix (x86_64-linux)
+
+From a checkout with Nix flakes enabled:
+
+```bash
+nix run .#thinkrail-desktop          # native app (also the default package)
+nix run .#thinkrail-cli -- --no-open # browser host; prints its URL
+```
+
+Use `nix build .#thinkrail-desktop` or `nix build .#thinkrail-cli` to build without launching. These are
+source builds with development identity, not the signed release installers. Manage updates and removal
+through Nix; do not use `thinkrail update` or `thinkrail uninstall` for a Nix installation. Both launchers
+keep app data in the usual `~/.thinkrail` location. For the development shell, see
+[Contributing](CONTRIBUTING.md#nix-development-x86_64-linux).
+
 ### Platform notes
 
 | Platform | Desktop | CLI |

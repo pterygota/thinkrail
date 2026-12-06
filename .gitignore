@@ -44,3 +44,7 @@ playwright-report-desktop/
 
 # Astro's generated type cache
 .astro/
+.devenv
+.direnv
+/result
+/result-*

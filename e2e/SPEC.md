@@ -91,6 +91,15 @@ compaction to keep the request small and deterministic, restoring the settings b
 It neither changes the provider/effort selection nor proves removal of a fixed output cap; the focused
 SDK reserve-independence canary owns that assertion.
 
+## Nix development environment
+
+`THINKRAIL_E2E_SYSTEM_PATH` optionally replaces the fixed OS-tool directories in the hermetic host PATH.
+The Nix development shell sets it to a curated store-only set of Git and shell utilities, never the
+caller's full PATH. Fake tools still come first; real Central, pi, and editor executables remain absent.
+Without the variable, existing platform behavior is unchanged. The Nix shell supplies Nix-patched
+headless Chromium and WebKit binaries at the repository-pinned Playwright revisions, not nixpkgs'
+current Playwright revisions. Headed browser debugging is outside this initial shell configuration.
+
 ## Repository cloning
 
 `clone-project.spec.ts` clones disposable local `file:` repositories through the Welcome and rail menus,

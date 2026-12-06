@@ -34,6 +34,34 @@ Running `thinkrail update` from source installs a published binary; it does not 
 dependencies, or rebuild the checkout. On-disk app state (projects, workspaces, worktrees) lives under
 `~/.thinkrail`.
 
+### Nix development (x86_64-linux)
+
+With flakes enabled, `nix develop` provides the pinned Bun, Node, Git, ripgrep, and Electrobun build
+toolchain. Run `bun install --frozen-lockfile` and `bun run dev` inside it as above. Shell entry only
+prepares an isolated toolchain cache under `.devenv/`; it does not install npm dependencies or start
+services. For direnv with nix-direnv installed, run `direnv allow` instead.
+
+Build either launcher with `nix build .#thinkrail-cli` or `nix build .#thinkrail-desktop`. Both reuse one
+web artifact and the same offline dependency cache. `nix run .#thinkrail-cli -- --no-open` launches the
+browser host; `nix run .#thinkrail-desktop` opens the native app. Nix builds retain development identity
+and are updated through Nix, not the application's release installers.
+
+After changing `bun.lock`, regenerate the dependency expression explicitly:
+
+```bash
+nix run .#bun2nix -- -c ../ -o nix/bun.nix
+nix fmt -- flake.nix nix/*.nix
+```
+
+Commit `nix/bun.nix` with the lockfile. Bun upgrades also require updating its fetch hash in `flake.nix`;
+Electrobun upgrades require reviewing the paired toolchain pins and hashes in `nix/toolchain.nix`.
+See [`nix/SPEC.md`](nix/SPEC.md) for packaging boundaries and native compatibility decisions.
+
+The shell also supplies Nix-patched Chromium headless-shell and WebKit binaries matching the repository's
+Playwright pin; run `bun run e2e` directly, without `playwright install`. Its host PATH remains isolated:
+only explicitly selected Nix shell utilities and test-owned fake tools are exposed. Playwright upgrades
+require updating the revisions and fetch hashes in `nix/browsers.nix`.
+
 To run the launchers:
 
 ```bash

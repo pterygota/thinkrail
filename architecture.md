@@ -66,6 +66,9 @@ CLI build metadata, server test fixtures, and shared teardown; root tools and br
 No product package imports the test workspace, and it has no application build step or Electrobun SDK
 dependency. This keeps test process drivers outside both launchers and the server library.
 
+[[module-nix]] composes the existing launcher builds and a development shell outside the product rings.
+Its pinned dependencies and native toolchain are packaging inputs, not an alternative host runtime.
+
 ## Decisions
 
 1. **Client/host split.** Engine host owns `pi` and state; the UI is a portable client; the wire is the

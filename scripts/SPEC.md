@@ -99,4 +99,9 @@ reaches them synchronously, default parameters included, transitively; a module-
 or registered tool `summary` that reads them. Event handlers (`on*` and other non-render props), effects and
 deferred callbacks are event-time and pass. Fixture tests pin each shape, both flagged and allowed. There is no suppression mechanism; a false positive is fixed in the checker with a test.
 
+Turbo retains its strict environment filtering while explicitly passing Nix's native toolchain selectors,
+isolated Hutch cache, offline flag, and library search path through to tasks. This allows desktop
+preparation and native tests inside the development shell to use its pinned inputs rather than download
+another runtime; [[module-nix]] owns their values.
+
 `typecheck:root` type-checks root tooling: these scripts and the root Playwright configs, plus the `e2e/` helpers those configs import, through the root `tsconfig.json`. Turbo registers it as `//#typecheck:root`, and `bun run typecheck` runs it beside every workspace `typecheck`. Each nested tooling tree extends the root config with its own `include` and runs as an extra `tsc -p` step of `typecheck:root` (today: `e2e/tsconfig.json`).

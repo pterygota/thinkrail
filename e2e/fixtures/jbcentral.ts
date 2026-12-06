@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Locator, type Page } from "@playwright/test";
 import { JBCENTRAL_STATUS_TTL_MS } from "@thinkrail/shared/jbcentral";
+import { hermeticE2ePath } from "./executables";
 import {
 	E2E_CENTRAL_EXTENSION_SOURCE,
 	E2E_CENTRAL_LOG,
@@ -52,7 +53,7 @@ export function assertOnlyReviewedArgv(): void {
 export function runCentralOnHost(...argv: string[]): void {
 	execFileSync(join(E2E_FAKE_BIN_DIR, "central"), argv, {
 		env: {
-			PATH: "/usr/bin:/bin",
+			PATH: hermeticE2ePath(E2E_FAKE_BIN_DIR),
 			HOME: E2E_HOME_DIR,
 			CENTRAL_STUB_STATE: E2E_CENTRAL_STATE,
 			CENTRAL_STUB_LOG: E2E_CENTRAL_LOG,
