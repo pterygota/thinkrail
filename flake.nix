@@ -37,6 +37,7 @@
         default = packages.thinkrail-desktop;
         bun2nix = bunTools;
       };
+      homeManagerModules.default = import ./nix/home-manager.nix self;
       devShells.${system}.default = pkgs.mkShell (
         packages.toolchain.environment
         // {

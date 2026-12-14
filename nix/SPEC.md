@@ -10,13 +10,14 @@ references: [module-cli, module-desktop]
 
 ## Responsibility
 
-Package the existing CLI and Electrobun desktop launcher from source and provide an opt-in development
-shell. Initial support is x86_64-linux; other platforms are not advertised until verified.
+Package the existing CLI and Electrobun desktop launcher from source and provide an opt-in Home Manager
+module and development shell. Initial support is x86_64-linux; other platforms are not advertised until verified.
 
 ## Boundary
 
 - **Public surface:** root flake packages `thinkrail-cli`, `thinkrail-desktop`, and default desktop;
-  `devShells.default`; package checks and a Nix formatter. `default.nix` composes private Nix expressions.
+  `homeManagerModules.default` (`programs.thinkrail`); `devShells.default`; package checks and a Nix
+  formatter. `default.nix` composes private Nix expressions.
 - **Allowed dependencies:** pinned nixpkgs and bun2nix, workspace manifests/lockfile, existing launcher
   build commands and their artifacts, and checksum-pinned upstream toolchain releases.
 - **Forbidden:** another agent runtime, feature logic, ambient user credentials/state, network access
@@ -29,6 +30,10 @@ Nix owns installed software updates; packages retain development identity and do
 self-update capabilities. Mutable app state and provider credentials remain in the usual user locations,
 never the store. Shell entry performs no installs, starts no services, and reads no provider credentials.
 Generated dependency metadata is updated explicitly when `bun.lock` changes, not by non-Nix installs.
+Home Manager selects launchers, scopes environment overrides and extra tools to their wrappers, and
+links individual user themes. It neither starts a host nor owns mutable settings or Pi configuration.
+The consuming configuration supplies Home Manager.
+
 Native resources are patched for NixOS where necessary; runtime environment changes are scoped to the
 package or development shell rather than system-wide loader settings. Turbo explicitly passes the Nix
 native-toolchain environment through its otherwise strict task environment.
