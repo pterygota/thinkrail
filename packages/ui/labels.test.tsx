@@ -1,16 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
-import { applyLocale } from "@thinkrail/locales/react";
+import { applyLocale, useT } from "@thinkrail/locales/react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Command, CommandList } from "./command";
+import { Command, CommandInput, CommandList } from "./command";
 import { ToastProvider, ToastViewport } from "./toast";
 
 afterEach(() => applyLocale("en", {}));
 
-test("library defaults for the suggestion list and toast region follow the interface language", () => {
+test("library defaults for the suggestion list and toast region follow the interface language", async () => {
 	const render = () =>
 		renderToStaticMarkup(
 			<>
-				<Command>
+				<Command label="Search">
 					<CommandList />
 				</Command>
 				<ToastProvider>
@@ -20,7 +20,7 @@ test("library defaults for the suggestion list and toast region follow the inter
 		);
 	expect(render()).toContain('aria-label="Suggestions"');
 	expect(render()).toContain('aria-label="Notifications (F8)"');
-	applyLocale("de", {
+	await applyLocale("de", {
 		de: {
 			"common.suggestions": "Vorschläge",
 			"common.notificationsRegion": "Benachrichtigungen ({{hotkey}})",
@@ -28,4 +28,23 @@ test("library defaults for the suggestion list and toast region follow the inter
 	});
 	expect(render()).toContain('aria-label="Vorschläge"');
 	expect(render()).toContain('aria-label="Benachrichtigungen (F8)"');
+});
+
+function LocalizedSearch() {
+	const t = useT();
+	return (
+		<Command label={t("chat.modelPicker.searchWithLevel")}>
+			<CommandInput />
+			<CommandList />
+		</Command>
+	);
+}
+
+test("the command input's label follows the interface language", async () => {
+	const render = () => renderToStaticMarkup(<LocalizedSearch />);
+	expect(render()).toMatch(/<label[^>]*>Search models… \(append a level: opus high\)<\/label>/);
+	await applyLocale("de", {
+		de: { "chat.modelPicker.searchWithLevel": "Modelle suchen… (Level anhängen: opus high)" },
+	});
+	expect(render()).toMatch(/<label[^>]*>Modelle suchen… \(Level anhängen: opus high\)<\/label>/);
 });

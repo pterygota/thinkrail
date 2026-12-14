@@ -44,6 +44,27 @@ export interface LayoutDocumentTab {
 	docPath: string;
 }
 
+export interface LayoutExtensionTab {
+	kind: "extension";
+	id: string;
+	name: string;
+	extension: string;
+	panel: string;
+	titleKey: string;
+	params: Readonly<Record<string, string>>;
+}
+
+export type LayoutResourceKind = "command" | "subagent" | "mcp";
+
+export interface LayoutResourceTab {
+	kind: "resource";
+	id: string;
+	name: string;
+	sessionId: string;
+	resource: LayoutResourceKind;
+	resourceId: string;
+}
+
 export interface LayoutTerminalTab {
 	kind: "terminal";
 	id: string;
@@ -64,6 +85,8 @@ export type LayoutCenterTab =
 	| LayoutChangesTab
 	| LayoutChatTab
 	| LayoutDocumentTab
+	| LayoutExtensionTab
+	| LayoutResourceTab
 	| LayoutTerminalTab;
 export type LayoutAuxiliaryTab = LayoutToolTab | LayoutTerminalTab;
 export type LayoutSideTab = LayoutAuxiliaryTab;

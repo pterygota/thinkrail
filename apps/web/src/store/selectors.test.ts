@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+	ARTIFACT_OUTPUTS_PROTOCOL_VERSION,
+	ARTIFACT_ROLES_PROTOCOL_VERSION,
 	MODEL_PICKER_PROTOCOL_VERSION,
 	type Project,
+	SEARCH_PROTOCOL_VERSION,
 	type SessionState,
 	type SessionStateRecord,
 	type WireModel,
@@ -18,9 +21,13 @@ import {
 	isUserOwnedWorkspace,
 	matchesWorktreePath,
 	selectActiveEditorTab,
+	selectActiveRepoWorkspaceId,
+	selectActiveSubagentProjectTrust,
 	selectActiveWorkspace,
 	selectActiveWorkspaceProjectId,
 	selectAgentReviewCommentCount,
+	selectArtifactsRoundFilter,
+	selectArtifactsView,
 	selectAttentionCenterResourceCacheKey,
 	selectAttentionCenterResourceReady,
 	selectAttentionCenterTab,
@@ -28,19 +35,33 @@ import {
 	selectCatalogModel,
 	selectChatAttended,
 	selectChatFirstPrompt,
+	selectChatPersisted,
 	selectChatTitle,
+	selectChatWorkspaceFirstPrompt,
+	selectChatWorkspaceSession,
+	selectCompactionBlocker,
 	selectCompletionMarkedUnread,
 	selectContextProject,
+	selectContextRepoProject,
 	selectFileChangeSince,
+	selectHasTextSearchScope,
 	selectHistoryTarget,
+	selectHostReachable,
+	selectHostSearchAvailable,
+	selectHostSearchReady,
 	selectKnownChatLocation,
 	selectKnownChatTitle,
 	selectLayoutResourcePlacement,
 	selectLayoutTabPlaced,
 	selectLayoutTabPlacement,
+	selectLayoutToolShowing,
+	selectPersistedChatTabs,
 	selectProjectIsRunning,
 	selectProjectNeedsAttention,
+	selectRailPlanSessionId,
 	selectReadyCompletionAck,
+	selectResourcesCardEdge,
+	selectSessionNeedsAttention,
 	selectSkillsStale,
 	selectSupportsModelPicker,
 	selectUnnamedChatFirstPrompts,
@@ -68,6 +89,26 @@ test("connection generations reject stale or disconnected read settlements", () 
 	expect(isConnectedGeneration({ status: "connected", connectionGeneration: 4 }, 4)).toBe(true);
 	expect(isConnectedGeneration({ status: "connected", connectionGeneration: 5 }, 4)).toBe(false);
 	expect(isConnectedGeneration({ status: "disconnected", connectionGeneration: 4 }, 4)).toBe(false);
+});
+
+test("host search stays available across a reconnect, but asks only a reachable host that serves it", () => {
+	const state = (
+		status: string,
+		protocolVersion: number | null,
+		welcomeProtocolVersion: number | null,
+	) => ({
+		status,
+		protocolVersion,
+		welcomeProtocolVersion,
+		welcomeGeneration: welcomeProtocolVersion === null ? 0 : 1,
+	});
+	const current = state("connected", SEARCH_PROTOCOL_VERSION, SEARCH_PROTOCOL_VERSION);
+	const blip = state("connecting", null, SEARCH_PROTOCOL_VERSION);
+	const older = state("connected", SEARCH_PROTOCOL_VERSION - 1, SEARCH_PROTOCOL_VERSION - 1);
+	expect([current, blip, older].map(selectHostSearchAvailable)).toEqual([true, true, false]);
+	expect([current, blip, older].map(selectHostReachable)).toEqual([true, false, true]);
+	expect([current, blip, older].map(selectHostSearchReady)).toEqual([true, false, false]);
+	expect(selectHostReachable(state("connected", null, null))).toBe(false);
 });
 
 test("chat rename capability follows the host protocol snapshot", () => {
@@ -116,6 +157,13 @@ test("normalized rail flags keep attention binary and working orthogonal", () =>
 		},
 	};
 	expect(selectWorkspaceNeedsAttention(state, "w1")).toBe(true);
+	expect(selectSessionNeedsAttention(state, "w1", "a")).toBe(false);
+	expect(selectSessionNeedsAttention(state, "w1", "b")).toBe(true);
+	expect(selectSessionNeedsAttention(state, "w2", "c")).toBe(true);
+	expect(selectSessionNeedsAttention(state, "w3", "d")).toBe(false);
+	expect(selectSessionNeedsAttention(state, "w4", "e")).toBe(false);
+	expect(selectSessionNeedsAttention(state, "w1", "c")).toBe(false);
+	expect(selectSessionNeedsAttention(state, "missing", "b")).toBe(false);
 	expect(selectWorkspaceIsRunning(state, "w1")).toBe(true);
 	expect(selectWorkspaceNeedsAttention(state, "w2")).toBe(true);
 	expect(selectWorkspaceIsRunning(state, "w2")).toBe(true);
@@ -477,6 +525,65 @@ test("layout placement lookup traverses recursive center and every auxiliary reg
 	expect(selectAttentionCenterResourceCacheKey(state, "ws")).toBe("legacy-file-placement");
 });
 
+test("the Resources card sits at the bottom in oldest first and follows the setting in newest first", () => {
+	for (const resourcesCardEdge of ["header", "bottom"] as const) {
+		expect(selectResourcesCardEdge({ chatMessageOrder: "oldest-first", resourcesCardEdge })).toBe(
+			"bottom",
+		);
+		expect(selectResourcesCardEdge({ chatMessageOrder: "newest-first", resourcesCardEdge })).toBe(
+			resourcesCardEdge,
+		);
+	}
+});
+
+test("a tool shows only as the selected tab of an expanded pane in a visible region", () => {
+	const layout = (folded: boolean, visible = true): WorkspaceLayoutDocument => ({
+		version: 2,
+		center: { kind: "group", id: "center", tabs: [] },
+		left: { visible: false, width: 0.2, groups: [] },
+		right: {
+			visible,
+			width: 0.2,
+			groups: [
+				{
+					id: "tools",
+					weight: 1,
+					folded,
+					tabs: [
+						{ kind: "tool", id: "tool:plan", name: "Plan", tool: "plan" },
+						{ kind: "tool", id: "tool:resources", name: "Resources", tool: "resources" },
+					],
+				},
+			],
+		},
+		bottom: { visible: false, height: 0.3, alignment: "center", groups: [] },
+		toolRestoreTargets: {},
+	});
+	const state = (document: WorkspaceLayoutDocument, selected?: string) => ({
+		layoutDocumentsByWorkspace: { ws: document },
+		layoutAttentionByWorkspace: {
+			ws: {
+				selectedByGroup: selected ? { tools: selected } : {},
+				lastFocusedCenterGroupId: "center",
+				lastFocusedSideGroupId: {},
+				navigationClockByGroup: {},
+			},
+		},
+	});
+	expect(selectLayoutToolShowing(state(layout(false)), "ws", "plan")).toBe(true);
+	expect(selectLayoutToolShowing(state(layout(false)), "ws", "resources")).toBe(false);
+	expect(selectLayoutToolShowing(state(layout(false), "tool:resources"), "ws", "resources")).toBe(
+		true,
+	);
+	expect(selectLayoutToolShowing(state(layout(true), "tool:resources"), "ws", "resources")).toBe(
+		false,
+	);
+	expect(
+		selectLayoutToolShowing(state(layout(false, false), "tool:resources"), "ws", "resources"),
+	).toBe(false);
+	expect(selectLayoutToolShowing(state(layout(false)), "missing", "plan")).toBe(false);
+});
+
 test("registered documents participate in legacy selection readiness", () => {
 	const layout: WorkspaceLayoutDocument = {
 		version: 2,
@@ -528,11 +635,67 @@ test("registered documents participate in legacy selection readiness", () => {
 	expect(selectAttentionCenterResourceCacheKey(state, "ws")).toBe("local-todo");
 });
 
+test("a selected resource tab mirrors into the legacy selection, so the active editor tab names it", () => {
+	const resource = {
+		kind: "resource" as const,
+		id: "local-scout",
+		workspaceId: "ws",
+		name: "scout",
+		sessionId: "chat",
+		resource: "subagent" as const,
+		resourceId: "child",
+	};
+	const layout: WorkspaceLayoutDocument = {
+		version: 2,
+		center: {
+			kind: "group",
+			id: "center",
+			tabs: [
+				{
+					kind: "resource",
+					id: "placed-scout",
+					name: "scout",
+					sessionId: "chat",
+					resource: "subagent",
+					resourceId: "child",
+				},
+			],
+		},
+		left: { visible: false, width: 0.2, groups: [] },
+		right: { visible: false, width: 0.2, groups: [] },
+		bottom: { visible: false, height: 0.3, alignment: "center", groups: [] },
+		toolRestoreTargets: {},
+	};
+	const state = {
+		layoutDocumentsByWorkspace: { ws: layout },
+		layoutAttentionByWorkspace: {
+			ws: {
+				selectedByGroup: { center: "placed-scout" },
+				lastFocusedCenterGroupId: "center",
+				lastFocusedSideGroupId: {},
+				navigationClockByGroup: { center: 0 },
+			},
+		},
+		tabsByWorkspace: { ws: [resource] },
+		terminalsByWorkspace: {},
+	};
+	expect(selectAttentionCenterResourceCacheKey(state, "ws")).toBe("local-scout");
+});
+
 test("active workspace selectors resolve the workspace and its owning project", () => {
 	const state = { activeWorkspaceId: "w2", workspaces };
 
 	expect(selectActiveWorkspace(state)).toBe(workspace);
 	expect(selectActiveWorkspaceProjectId(state)).toBe("p2");
+});
+
+test("a chat without a project is no repository workspace to scope to", () => {
+	expect(selectActiveRepoWorkspaceId({ activeWorkspaceId: "w2", workspaces })).toBe("w2");
+	const chats = { c: [{ ...workspace, id: "chat-1", projectId: "c", kind: "chat" as const }] };
+	expect(
+		selectActiveRepoWorkspaceId({ activeWorkspaceId: "chat-1", workspaces: chats }),
+	).toBeUndefined();
+	expect(selectActiveRepoWorkspaceId({ activeWorkspaceId: null, workspaces })).toBeUndefined();
 });
 
 test("active workspace selectors return null when the workspace is absent", () => {
@@ -551,6 +714,36 @@ test("context project prefers the active workspace owner", () => {
 			workspaces,
 		}),
 	).toBe(projectTwo);
+});
+
+test("new work goes to the context repository, never the Chats container", () => {
+	const chats: Project = { ...projectOne, id: "c", name: "Chats", kind: "chats" };
+	const chat: Workspace = { ...workspace, id: "chat-1", projectId: "c", kind: "chat" };
+	const state = (selectedProjectId: string | null) => ({
+		activeWorkspaceId: "chat-1",
+		selectedProjectId,
+		projects: [chats, projectOne, projectTwo],
+		workspaces: { c: [chat], p1: [], p2: [workspace] },
+	});
+	expect(selectContextRepoProject(state("p2"))).toBe(projectTwo);
+	expect(selectContextRepoProject(state("c"))).toBe(projectOne);
+	expect(selectContextRepoProject({ ...state(null), activeWorkspaceId: "w2" })).toBe(projectTwo);
+	expect(selectContextRepoProject({ ...state(null), projects: [chats] })).toBeNull();
+});
+
+test("Find in Files has a root in a workspace or a repository's Home, never the Chats container's", () => {
+	const chats: Project = { ...projectOne, id: "c", name: "Chats", kind: "chats" };
+	const chat: Workspace = { ...workspace, id: "chat-1", projectId: "c", kind: "chat" };
+	const state = (activeWorkspaceId: string | null, selectedProjectId: string | null) => ({
+		activeWorkspaceId,
+		selectedProjectId,
+		projects: [chats, projectOne],
+		workspaces: { c: [chat], p1: [] },
+	});
+	expect(selectHasTextSearchScope(state("chat-1", "c"))).toBe(true);
+	expect(selectHasTextSearchScope(state(null, "p1"))).toBe(true);
+	expect(selectHasTextSearchScope(state(null, "c"))).toBe(false);
+	expect(selectHasTextSearchScope(state(null, null))).toBe(false);
 });
 
 test("context project falls back to the selected Project Home", () => {
@@ -650,6 +843,52 @@ test("selectHistoryTarget falls back to the newest chat tab when a non-chat tab 
 			}),
 		).toEqual({ workspaceId: "w2", tabId: "w2:s2", sessionId: "s2" });
 	}
+});
+
+test("the rail tools follow the chat of the attended resource tab, else the workspace's chat tab", () => {
+	const scoutId = "w2:resource:s1:subagent:child";
+	const layout: WorkspaceLayoutDocument = {
+		version: 2,
+		center: {
+			kind: "group",
+			id: "center",
+			tabs: [
+				{
+					kind: "resource",
+					id: scoutId,
+					name: "scout",
+					sessionId: "s1",
+					resource: "subagent",
+					resourceId: "child",
+				},
+				{ kind: "chat", id: chat2.id, name: "Two", sessionId: "s2" },
+				{ kind: "file", id: fileTab.id, name: "a.ts", path: "src/a.ts" },
+			],
+		},
+		left: { visible: false, width: 0.2, groups: [] },
+		right: { visible: false, width: 0.2, groups: [] },
+		bottom: { visible: false, height: 0.3, alignment: "center", groups: [] },
+		toolRestoreTargets: {},
+	};
+	const attended = (selected: string) => ({
+		layoutDocumentsByWorkspace: { w2: layout },
+		layoutAttentionByWorkspace: {
+			w2: {
+				selectedByGroup: { center: selected },
+				lastFocusedCenterGroupId: "center",
+				lastFocusedSideGroupId: {},
+				navigationClockByGroup: { center: 0 },
+			},
+		},
+		tabsByWorkspace: { w2: [chat1, chat2, fileTab] },
+		activeTabByWorkspace: { w2: chat2.id },
+	});
+	expect(selectRailPlanSessionId(attended(scoutId), "w2")).toBe("s1");
+	expect(selectRailPlanSessionId(attended(fileTab.id), "w2")).toBe("s2");
+	expect(selectRailPlanSessionId(attended(chat2.id), "w2")).toBe("s2");
+	expect(
+		selectRailPlanSessionId({ ...attended(scoutId), layoutAttentionByWorkspace: {} }, "w2"),
+	).toBe("s2");
 });
 
 test("selectHistoryTarget is null only with no chat to open", () => {
@@ -798,15 +1037,15 @@ describe("file change signal", () => {
 	});
 });
 
-test("the host-named default workspace shows in the interface language until it is renamed", () => {
-	applyLocale("de", { de: { "store.workspace.defaultName": "Standard" } });
+test("the host-named default workspace shows in the interface language until it is renamed", async () => {
+	await applyLocale("de", { de: { "store.workspace.defaultName": "Standard" } });
 	try {
 		const t = currentTranslator();
 		expect(workspaceName(t, { kind: "default", name: "Default" })).toBe("Standard");
 		expect(workspaceName(t, { kind: "default", name: "Main checkout" })).toBe("Main checkout");
 		expect(workspaceName(t, { name: "Default" })).toBe("Default");
 	} finally {
-		applyLocale("en", {});
+		await applyLocale("en", {});
 	}
 });
 
@@ -949,6 +1188,61 @@ describe("the first prompt of an unnamed chat", () => {
 		expect(selectChatFirstPrompt(state, "w1", "unknown")).toBeUndefined();
 	});
 
+	test("a chat workspace reads its conversation's first prompt", () => {
+		const state = {
+			sessions: {},
+			sessionStateByWorkspace: { chat1: { s1: { ...record("s1"), workspaceId: "chat1" } } },
+			closedChatsByWorkspace: {},
+		};
+		expect(selectChatWorkspaceFirstPrompt(state, "chat1")).toBeUndefined();
+		state.sessionStateByWorkspace.chat1.s1 = {
+			...record("s1", "Plan the trip"),
+			workspaceId: "chat1",
+		};
+		expect(selectChatWorkspaceFirstPrompt(state, "chat1")).toBe("Plan the trip");
+		expect(selectChatWorkspaceFirstPrompt(state, "missing")).toBeUndefined();
+	});
+
+	test("a chat has a session file once a prompt or a turn is known, never while it is empty", () => {
+		const state = {
+			tabsByWorkspace: {
+				w1: [
+					chatTab("s1", ""),
+					chatTab("s2", "Named before a message"),
+					chatTab("s3", ""),
+					chatTab("s1", ""),
+				],
+			},
+			sessions: {
+				s3: {
+					...EMPTY_RUNTIME,
+					turns: [userTurn('<review id="r" branch="b" base="c" comments="0">')],
+				},
+				s4: EMPTY_RUNTIME,
+			},
+			sessionStateByWorkspace: {
+				w1: { s1: record("s1", "Fix the login redirect"), s2: record("s2") },
+				chat1: {
+					empty: { ...record("empty"), workspaceId: "chat1" },
+					later: { ...record("later", "Plan the trip"), workspaceId: "chat1" },
+				},
+			},
+			closedChatsByWorkspace: {
+				w1: [{ sessionId: "s5", title: "", firstPrompt: "From the closed summary", closedAt: 1 }],
+			},
+		};
+		expect(selectChatPersisted(state, "w1", "s1")).toBe(true);
+		expect(selectChatPersisted(state, "w1", "s2")).toBe(false);
+		expect(selectChatPersisted(state, "w1", "s3")).toBe(true);
+		expect(selectChatPersisted(state, "w1", "s4")).toBe(false);
+		expect(selectChatPersisted(state, "w1", "s5")).toBe(true);
+		expect(selectChatPersisted(state, "w1", "unknown")).toBe(false);
+		expect(selectPersistedChatTabs(state, "w1")).toEqual(["s1", "s3"]);
+		expect(selectPersistedChatTabs(state, "missing")).toEqual([]);
+		expect(selectChatWorkspaceSession(state, "chat1")).toBe("later");
+		expect(selectChatWorkspaceSession(state, "missing")).toBeNull();
+	});
+
 	test("titles and tab labels fall back to the prompt only while the chat has no name", () => {
 		const t = currentTranslator();
 		const planTab: EditorTab = {
@@ -980,4 +1274,86 @@ describe("the first prompt of an unnamed chat", () => {
 			s4: "Plan this one",
 		});
 	});
+});
+
+test("agent catalog trust follows only the active repository workspace, never Chats or project Home", () => {
+	const state = {
+		projects: [{ ...projectTwo, piResourceTrust: "granted" as const }],
+		workspaces,
+		activeWorkspaceId: workspace.id,
+		selectedProjectId: projectTwo.id,
+	};
+	expect(selectActiveSubagentProjectTrust(state)).toBe("granted");
+	expect(
+		selectActiveSubagentProjectTrust({
+			...state,
+			projects: [{ ...projectTwo, piResourceTrust: "untrusted" }],
+		}),
+	).toBe("untrusted");
+	expect(selectActiveSubagentProjectTrust({ ...state, activeWorkspaceId: null })).toBeUndefined();
+	expect(
+		selectActiveSubagentProjectTrust({
+			...state,
+			workspaces: { p2: [{ ...workspace, kind: "chat" }] },
+		}),
+	).toBeUndefined();
+});
+
+describe("the Artifacts view", () => {
+	const at = (
+		protocolVersion: number | null,
+		artifactsView: Parameters<typeof selectArtifactsView>[0]["artifactsView"] = null,
+		disabledExtensions: string[] = [],
+	) => ({ protocolVersion, artifactsView, disabledExtensions });
+
+	test("opens on Outputs, else Smart, else List, by what the host and the extension switch allow", () => {
+		expect(selectArtifactsView(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION))).toBe("outputs");
+		expect(selectArtifactsView(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION, null, ["outputs"]))).toBe(
+			"smart",
+		);
+		expect(selectArtifactsView(at(ARTIFACT_ROLES_PROTOCOL_VERSION))).toBe("smart");
+		expect(selectArtifactsView(at(ARTIFACT_ROLES_PROTOCOL_VERSION - 1))).toBe("list");
+	});
+
+	test("keeps the user's choice while it is offered and falls back when it is not", () => {
+		expect(selectArtifactsView(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION, "tree"))).toBe("tree");
+		expect(selectArtifactsView(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION, "smart"))).toBe("smart");
+		expect(selectArtifactsView(at(ARTIFACT_ROLES_PROTOCOL_VERSION, "outputs"))).toBe("smart");
+		expect(selectArtifactsView(at(ARTIFACT_ROLES_PROTOCOL_VERSION - 1, "smart"))).toBe("list");
+	});
+
+	test("the chat divider lists what the chosen view shows", () => {
+		expect(selectArtifactsRoundFilter(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION))).toBe("published");
+		expect(selectArtifactsRoundFilter(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION, "smart"))).toBe(
+			"results",
+		);
+		expect(selectArtifactsRoundFilter(at(ARTIFACT_OUTPUTS_PROTOCOL_VERSION, "list"))).toBe("all");
+	});
+});
+
+test("a manual compaction waits for the agent and for a compaction already running", () => {
+	const idle = {
+		execution: "idle",
+		runId: null,
+		needsInput: null,
+		completion: null,
+		completionUnread: false,
+		queuedCount: 0,
+		backgroundWork: false,
+	} as const;
+	const state = (runtime: Partial<typeof EMPTY_RUNTIME>) => ({
+		sessions: { s1: { ...EMPTY_RUNTIME, ...runtime } },
+	});
+	expect(selectCompactionBlocker({ sessions: {} }, "s1")).toBe("missing");
+	expect(selectCompactionBlocker(state({ hostState: idle }), "s1")).toBeNull();
+	expect(selectCompactionBlocker(state({ isStreaming: true }), "s1")).toBe("working");
+	expect(
+		selectCompactionBlocker(state({ hostState: { ...idle, backgroundWork: true } }), "s1"),
+	).toBe("working");
+	expect(
+		selectCompactionBlocker(
+			state({ turns: [{ kind: "compaction", id: "c1", status: "running" }] }),
+			"s1",
+		),
+	).toBe("compacting");
 });

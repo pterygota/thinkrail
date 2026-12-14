@@ -1,10 +1,14 @@
 import {
+	RiApps2Fill,
+	RiApps2Line,
 	RiBookOpenFill,
 	RiBookOpenLine,
 	RiChat2Fill,
 	RiChat2Line,
 	RiDiscussFill,
 	RiDiscussLine,
+	RiDonutChartFill,
+	RiDonutChartLine,
 	RiFileFill,
 	RiFileLine,
 	RiFolder2Fill,
@@ -14,6 +18,14 @@ import {
 	RiLayout2Fill,
 	RiLayout2Line,
 	RiListCheck3,
+	RiPlugFill,
+	RiPlugLine,
+	RiRobot2Fill,
+	RiRobot2Line,
+	RiShapesFill,
+	RiShapesLine,
+	RiStackFill,
+	RiStackLine,
 	RiTaskFill,
 	RiTaskLine,
 	RiTerminalBoxFill,
@@ -39,6 +51,14 @@ export function tabIcon(tab: LayoutTab, active = false, cls = "size-14 shrink-0"
 			return active ? <RiChat2Fill className={cls} /> : <RiChat2Line className={cls} />;
 		case "document":
 			return <RiListCheck3 className={cls} />;
+		case "extension":
+			return active ? <RiApps2Fill className={cls} /> : <RiApps2Line className={cls} />;
+		case "resource":
+			if (tab.resource === "subagent")
+				return active ? <RiRobot2Fill className={cls} /> : <RiRobot2Line className={cls} />;
+			if (tab.resource === "mcp")
+				return active ? <RiPlugFill className={cls} /> : <RiPlugLine className={cls} />;
+			return active ? <RiTerminalBoxFill className={cls} /> : <RiTerminalBoxLine className={cls} />;
 		case "terminal":
 			return active ? <RiTerminalBoxFill className={cls} /> : <RiTerminalBoxLine className={cls} />;
 		case "tool":
@@ -53,6 +73,16 @@ export function tabIcon(tab: LayoutTab, active = false, cls = "size-14 shrink-0"
 					return active ? <RiDiscussFill className={cls} /> : <RiDiscussLine className={cls} />;
 				case "plan":
 					return active ? <RiTaskFill className={cls} /> : <RiTaskLine className={cls} />;
+				case "artifacts":
+					return active ? <RiShapesFill className={cls} /> : <RiShapesLine className={cls} />;
+				case "context":
+					return active ? (
+						<RiDonutChartFill className={cls} />
+					) : (
+						<RiDonutChartLine className={cls} />
+					);
+				case "resources":
+					return active ? <RiStackFill className={cls} /> : <RiStackLine className={cls} />;
 				default:
 					return active ? <RiLayout2Fill className={cls} /> : <RiLayout2Line className={cls} />;
 			}

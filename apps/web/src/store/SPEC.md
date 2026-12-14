@@ -29,8 +29,8 @@ pages in lives on the same projection as `older`, one contiguous run per kind ri
 chain (else drops it, rather than show a list with a silent hole), a new connection generation drops it (a
 restart may surface interrupted runs inside it), and `appendChatResourceHistory` keeps a page only if the
 chain still ends where the page was asked from. `selectChatResourceGroups(snapshot, includeMcp, older)`
-hands back every held finished record per kind (window then run, newest first), the window alone as
-`recentFinished` (the only records that can be new), and what the host holds beyond them (`remaining`);
+hands back every held finished record per kind (window then run, newest first) and what the host holds
+beyond them (`remaining`);
 `selectChatResourceOldest` names the next page's anchor. Components do not derive these independently.
 `chatResources.ts` is the store's private implementation file for resource projection/state/scope/read
 types and the `staleChatResources` state transform. A parent settling does not clear its still-running
@@ -75,20 +75,35 @@ first and disabled/replaced rows last. `selectMcpWorkspaceStarting` drives the b
 re-read while a server starts. The state vocabulary and the attention/active predicates live in `lib`
 (`mcpState`) because the props-only chat resources module shares them.
 
+## Agent availability
+
+`disabledSubagents` mirrors `AppConfig.disabledSubagents` through the welcome/`applyConfig` fold (`[]` from
+an older host); the roster's switches render only it. `selectActiveSubagentProjectTrust` is the active
+repository workspace's project `piResourceTrust` (undefined for a chat or no workspace), which keys the
+roster's catalog reads ([[submodule-web-panels]]).
+
 ## Boundary
 
 - **Owns:** `appStore.ts` — connection/projects/workspaces state + setters. Connection state has two
   monotonic edges with different meanings: `setStatus("connected")` advances **`connectionGeneration`**
   for reconnect hydration, while **`welcomeGeneration`** advances only when one complete
   `server.welcome` snapshot lands. Every connection-status transition clears `protocolVersion`, so UI
-  capabilities remain unavailable between sockets and until the current socket's welcome is installed.
+  capabilities remain unavailable between sockets and until the current socket's welcome is installed;
+  **`welcomeProtocolVersion`** keeps the last installed welcome's protocol across a reconnect (in memory
+  only), for the one capability that must outlive a blip: **`selectHostSearchAvailable`** (the search
+  palette keeps its host scopes and rows) beside **`selectHostReachable`** (connected and this
+  connection's welcome — when a host search request may go out).
   **`installWelcomeSnapshot(protocolVersion, projects, recentProjects,
-  config?, hostPlatform?, hostUpdate?)`** installs protocol + both sorted project views + optional config,
-  host platform, optional host-update lifecycle snapshot + navigation repair and then advances that readiness
+  config?, hostPlatform?, hostUpdate?, hostAppVersion?, speech?)`** installs protocol + both sorted project views + optional config,
+  host platform, optional host-update lifecycle snapshot, the voice-input **`speech`** status (`null` from a
+  pre-v107 host) + navigation repair and then advances that readiness
   edge in one Zustand write; route validation and capability reads never observe a partial welcome.
+  `installSpeechStatus` replaces `speech` whole on each `speech.changed` push.
   `installProjectSnapshot` remains the project-only primitive for focused
-  callers. **`projects`** is the open rail, while **`recentProjects`** is the last-opened-ordered set of every
-  known open + closed project; the server omits closed records whose folder no longer exists.
+  callers. **`projects`** is the open rail in the host's order (`compareProjectRank` over `Project.rank`, so
+  every repository listing and fallback follows the user's arrangement), while **`recentProjects`** is the
+  last-opened-ordered set of every known open + closed project; the server omits closed records whose
+  folder no longer exists.
   **`applyProjectUpdated(project)`** is the one full-snapshot updater for
   `project.updated` pushes and authoritative project-mutation responses: it upserts/sorts Recents and either
   upserts/sorts the rail or removes the row when `closed === true`. Both actions reconcile stale navigation
@@ -107,12 +122,20 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   non-rail gestures) with **`toggleProjectExpanded(projectId)`** (the chevron), **`expandProject(projectId)`**
   (idempotent reveal: workspace creation / worktree attach / the active-workspace visibility rule), and
   `selectProject`'s **`{ reveal: true }`** option — the user-gesture variant that enters a project's home and
-  expands its row in one write (rail row click, Welcome-screen open adoption); navigation restore and the
+  expands its row and the Projects section in one write (rail row click, Welcome-screen open adoption); navigation restore and the
   workspace-removal fallback call it bare, staying expansion-neutral. Project-snapshot installs prune
   expansion to the open rail (a closed project's entry drops; identity-stable when unchanged).
   **`hydrateExpandedProjects(projectIds)`** seeds the set at boot from the `panels/projectExpansion`
   persistence module — the store itself still touches no storage: that module owns the localStorage
   mirror (host-qualified key, best-effort writes, untrusted reads) and subscribes to changes.
+  **`collapsedPanelSections: Record<string, true>`** is the Projects panel's two top-level sections
+  (`PanelSectionId`: `"chats"` | `"projects"`) collapsed — the same per-browser view-state rationale as
+  rail expansion, with **`togglePanelSection(section)`** (the section header), **`expandPanelSection(section)`**
+  (idempotent reveal: a gesture that navigates into a section never leaves its destination hidden), and
+  **`hydrateCollapsedPanelSections(sections)`** seeding at boot from the `panels/panelSectionCollapse`
+  persistence module. That module prefers the native stable-preference adapter under an unqualified key
+  and falls back to the host-qualified localStorage mirror: the desktop host binds port 0, so its
+  origin changes every launch and a raw localStorage mirror alone cannot survive a desktop restart.
   **Settled shelf.** `selectors.ts` owns **`selectWorkspacePartition(state, projectId, now)`** — the one
   derivation of a project's rows into `live` and `settled` (each settled row carrying its reason:
   `override`, `review merged|closed`, or `idle since`), consumed by the rail, the topbar's *Switch to*
@@ -129,7 +152,13 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   it); the active workspace while **`activeWorkspaceLiveLatch`** holds is live; a `review.state` of
   `merged`/`closed` with a valid `changedAt` and no newer `lastActiveAt` settles (an incomplete settled
   snapshot stays live and refreshable); an open review keeps live;
-  otherwise idle longer than **`settleIdleDays`** (mirrored from `AppConfig`, `null` = never) settles. The caller picks the **`order`** (`WorkspaceOrder`): `"created"` (the default) reverses the host's
+  otherwise idle longer than **`settleIdleDays`** (mirrored from `AppConfig`, `null` = never) settles.
+  `settledSince` dates a settled row (override `settledAt`, review `changedAt`, idle `lastActiveAt +
+  settleIdleDays`), and `selectSettledRemovalCandidates` returns rows settled at least
+  **`settledRemovalDays`** (mirrored, `null` = never) and only on a host at
+  `SETTLED_REMOVAL_PROTOCOL_VERSION` (`supportsSettledRemoval`; a rolled-back host can still carry the
+  persisted setting); `settledRemovalReview` (`{ projectId | null } |
+  null`) is which review dialog is open. The caller picks the **`order`** (`WorkspaceOrder`): `"created"` (the default) reverses the host's
   list — its registry insertion order, oldest created first — so both lists run newest created first: the
   rail's order, where a new workspace lands on top and a row never jumps while you work; `"recent"` sorts
   newest `lastActiveAt` first (newest created breaks ties) for the topbar's switcher; the Default row stays
@@ -175,6 +204,12 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   idempotent with the creating client's own post-create re-list); **`updateWorkspace(ws)`** folds a
   `workspace.updated` snapshot in: **replace** the record by `id` in `workspaces[ws.projectId]`, carrying
   over only the list-computed `diffStats` aggregate (the snapshot is the persisted record, which has none).
+  `setWorkspaces(projectId, rows, { withoutStats: true })` keeps a row's known `diffStats` the same way for a
+  list asked without stats. Any other list replaces them, so a stats-bearing list the host answered without
+  a row's stats (its comparison range no longer resolves) clears that badge.
+  **`mergeWorkspaceDiffStats(projectId, rows)`** applies a later stats-bearing list to the rows it returns,
+  setting or clearing `diffStats` by `id` and touching no other field, so it never undoes a newer push or
+  list.
   The push is authoritative, so a *replace* — never a merge: a merge could not clear an **optional field the
   host dropped** (`diffBase` re-pointed back to the creation base, the last `skillOverrides` entry removed,
   or `subagentsOverride` returned to inherited),
@@ -202,15 +237,20 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   together with every retained workspace-view remap, so an explicit group removal or preset application can
   never leave a hidden workspace referencing a dead group. Components never splice group/tab arrays. Empty
   groups are valid frame state and closing a final resource does not delete them. `layoutProjectionEpoch`
-  advances only when a local transition invalidates an uncontrolled pointer/resize draft.
+  advances only when a local transition invalidates an uncontrolled pointer/resize draft. `panelsToRestore`
+  is *Hide all panels*' runtime-only restore memory (the auxiliary regions it hid), installed by the same
+  `applyLocalLayoutState` payload as the frame and never persisted ([[submodule-web-shell-layout-state]]).
 
   The store owns values and actions, never persistence. `shell/layoutState` validates and hydrates one
   browser-endpoint/surface- or native-profile/window-qualified local document, subscribes to relevant state
-  edges, and persists the normalized frame/views/attention/preferences. `hydrateLocalLayoutState` installs
+  edges, and persists the normalized frame/views/attention/preferences and extension tabs' saved views. `hydrateLocalLayoutState` installs
   that document once; a missing or invalid document is represented by a Balanced frame with no workspace views. `clearWorkspaceTabs` removes the
   workspace view, attention, and associated local state when the workspace disappears. A page-lifetime
   `removedWorkspaceIds` tombstone rejects stale catalog/session/cache/workspace arrivals so an in-flight read
-  cannot recreate it.
+  cannot recreate it. No route enters a tombstoned workspace or a chat whose deletion did not finish
+  (`deletionPending`): `activateWorkspace`, `activateWorkspaceFromRoute`, `requestChatLocation`,
+  `requestHistoryOpen` and the removal fallback refuse them (`refusesEntry`), while a pending chat that is
+  already active stays active, its rows offering Retry.
 
   **Browser-local resource render state** is keyed by workspace + canonical resource id, never embedded in
   the frame. Loaded file/diff content and metadata, renderer choice, opaque renderer view state, diff layout,
@@ -241,15 +281,18 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   labels or a still-queued open, but cannot recreate a locally closed placement or steal focus.
   **The durable-title fold** routes
   `session_info_changed` through the same one-home chat-label mutation already used by extension-UI
-  `setTitle`: normalize an absent name to the empty untitled name (worded at render by `lib`'s
+  `setTitle`; each caller first folds an absent name to the empty untitled name (worded at render by `lib`'s
   `chatDisplayName`, as `selectChatTitle` does; `selectChatName` returns the stored name, and
-  `workspaceName(t, ws)` words the host-named default workspace); update the cached `ChatTab` and the same
+  `workspaceName(t, ws)` words the host-named default workspace) — `setTitle` folds any non-string, since
+  a host older than #1356 forwards one and a non-string name reaches the app-level error boundary; update
+  the cached `ChatTab` and the same
   session's `PlanTab` (each with its existing local placement and any queued open, matched by resource
   identity), and/or its `closedChatsByWorkspace` row; and change no recency, runtime, placement,
   navigation clock, or attention. The durable Pi event may supersede an extension's presentation-only title.
   An event for a session this surface has never listed remains a no-op—`session.list`/`session.getMessages`
   supply reconnect and later-hydration truth, so there is no title-specific event buffer.
-  `syncLegacySelection` mirrors the selected resource into temporary editor/terminal compatibility
+  `syncLegacySelection` mirrors the selected resource (a chat resource tab included, so
+  `activeTabByWorkspace` names it) into temporary editor/terminal compatibility
   state without becoming placement authority; its selector includes the matched cache/catalog key so identity
   repair retriggers the mirror.
 
@@ -273,20 +316,46 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   open a round there —
   both narrowed by the shared contracts guards) /
   `currentAssistantId` / `attemptAssistantId` (scopes overflow removal to the attempt actually observed) /
-  `isStreaming` / **`settlementTick`** (browser-local, monotonically incremented for every
-  `agent_settled`, so batched start+settle still exposes the completion edge to chat layout) / `model` /
+  `isStreaming` / **`runStartedAt`** (browser-local: when the current run's first `agent_start`
+  arrived, kept across retries and cleared on `agent_settled` — the start of a run whose trigger never
+  becomes a turn, for `chat`'s live run time) / **`idleTurnCount`** (browser-local: the transcript
+  length when the chat was last idle — set on `agent_settled` and by hydration/reconcile while not
+  streaming, `null` when first read mid-run — so `chat` can tell the next run's turns from the closed
+  rounds before it) / **`settlementTick`** (browser-local, monotonically incremented for every
+  `agent_settled`, so batched start+settle still exposes the completion edge to chat layout) /
+  **`settledRun`** (written in the same fold: a slice of the turns as settled — from the reply before the run
+  to the closer it inserted, so it retains at most about one round; with no known idle count (read mid-run)
+  the run is taken to start at the last prompt — with the closer's and the run's first
+  turn's indices rebased into it, plus the browser-local `runStartedAt` and settle time,
+  so the island's outcome flash reads one consistent snapshot even when start and settle arrive in one update
+  or a later transcript sync replaces the turns) / `model` /
   `thinkingLevel` / **`eventRevision`** (browser-local, incremented for every
   received Pi event; the compare-and-install fence for an authoritative transcript read) /
   **`syncedConnectionGeneration`** (which connected host generation the runtime's transcript was last read
   from) / `stats` / **`statsRefreshTick`** (browser-local invalidation for the mounted chat's authoritative
-  stats read) / `commands` / `draft` and its **extension-UI state** (`pendingExtUi` (typed by
+  stats read) / `commands` / `draft` / **`readingAnchor`** (browser-local detached transcript position
+  that survives the chat tab's unmount; written only by `chat` through `setChatReadingAnchor`) /
+  **`composerFocusWonOver`** (browser-local: the tool call the session's host was waiting on when its last
+  composer-focus request was served, else `null`; written only by `serveComposerFocusRequest`) /
+  **`promptImages`** (the composer's transient ready images, file attachments with the path each was
+  already copied to, pending decodes and native clipboard reads, errors, the in-flight upload's `AbortController` and a fresh generation
+  token; the pure model `PromptImagesState` + `newPromptImagesState` and its transitions
+  `withoutPromptChips` / `withCopiedPromptFile` / `withPendingWork` (pending work counts only on the
+  generation it started on) are the store's own `promptImageState.ts`, so runtime
+  creation runs no `chat` code). `updateChatPromptImages(sessionId, update)` changes
+  that draft atomically through the same existing-runtime-only boundary as text drafts. Remounts and
+  transcript reconciliation retain it; closing the runtime or clearing its workspace releases it.
+  A new runtime gets a different generation even when its session id is reused, so old decodes cannot
+  attach to a reopened chat. It has no disk or host representation. The runtime also owns its
+  **extension-UI state** (`pendingExtUi` (typed by
   `chat`'s `ExtUiDialogRequest`) + `extUiQueue` (overlapping dialogs FIFO so none orphans its server
   promise) + `extUiStatus` / `extUiWidget`), and **`notice`**: the host's closed `ProviderWarning` code
   (ExtUi `notice`, replayed like `notify`). `dismissSessionNotice(sessionId)` clears one chat;
   `silenceNotice(notice)` clears every chat once "Don't warn again" lands, and also drops
   buffered orphan `notice` frames, so a chat opened later does not replay one. `openChatSession` creates a runtime; `closeChatRuntime` /
   `clearWorkspaceState` drop it; per-session mutators (`appendUserMessage` / **`appendErrorTurn`** / `setStats` / `setCommands` /
-  `setCurrentModel` / `setThinkingLevel` / `setChatDraft` / `clearPendingExtUi`) take a `sessionId`.
+  `setCurrentModel` / `setThinkingLevel` / `setChatDraft` / `consumeComposerEdit` / `setChatReadingAnchor` / `clearPendingExtUi`)
+  take a `sessionId`.
   **`appendErrorTurn(sessionId, text)`** appends an `error` turn for a **rejected** turn-driving wire call
   (`session.prompt`/`steer`/`followUp`/`create`) — e.g. `prompt()` throwing "no API key" / a bad model —
   so a failed send lands in the chat instead of being swallowed; it carries no recovery action because Pi
@@ -294,7 +363,7 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   steer/follow-up cannot settle work the host is still running. A *streaming* fault instead ends the run through
   **`reduceSessionEvent`** at `agent_settled`, using the host-projected final terminal metadata:
   `stopReason: "error"` carries Pi's `errorMessage`, and `stopReason: "length"` becomes an actionable
-  truncation error — neither may become "✓ Done". The closer is placed by `chat`'s `insertRoundCloser`
+  truncation error — neither may end in a "Done" footer. The closer is placed by `chat`'s `insertRoundCloser`
   (ahead of trailing results that woke nobody, the same rule hydration uses). That settlement-created error turn alone carries the
   web-local `recovery: "try-again"` marker; hydration gives the same marker only to its synthesized current
   final failure. `appendUserMessage` consumes every prior marker in the same optimistic write that adds the
@@ -319,7 +388,9 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   Manual-command transport rejection uses one atomic store mutation: given the compaction-turn ids observed
   before the request, append a failed compaction turn only if none of the current ids is new. Thus a Pi failure
   already represented by `compaction_end` is never duplicated, while rejection before lifecycle begins is
-  still visible on the same compaction surface.
+  still visible on the same compaction surface. `selectCompactionBlocker` says why a manual compaction
+  should not start now — no runtime, a trailing `running` compaction turn, or the agent working (`isStreaming`
+  or host `isSessionWorking`) — for surfaces that offer it as a button rather than a command.
   **`auto_retry_start` mirrors pi's live-context surgery**: pi's `_prepareRetry` trims the failed
   attempt's assistant message from the live context before re-running the turn (the retry re-streams it
   as a new message) while *keeping it in the session file*, so the reducer drops the superseded failed
@@ -333,8 +404,11 @@ re-read while a server starts. The state vocabulary and the attention/active pre
     (contracts' `isSessionWorking`, so a chat idle on background commands or subagents still reads as
     running),
     unread-finished, and project/workspace rollups—no stored precedence or second running slice.
+    `selectSessionNeedsAttention` reads the same binary input-or-unread predicate as the workspace and
+    project rollups, scoped to one workspace/session; an absent record has no attention signal.
     The record's `firstPrompt` is the preferred source of **`selectChatFirstPrompt`** (then the
-    `ClosedChat` row, then the loaded runtime's user turns through contracts' `firstPromptOfTexts` — the
+    `ClosedChat` row — those two are **`selectReportedFirstPrompt`**, the host-reported reading the search
+    palette's place rule uses — then the loaded runtime's user turns through contracts' `firstPromptOfTexts` — the
     same reading the host applies, so an optimistic `/skill:` send or a leading package yields the head the
     host will report; the runtime only until the host has reported one, since a hydrated runtime may start
     after a compaction); `selectChatTitle` folds it through `chatDisplayName`,
@@ -344,7 +418,12 @@ re-read while a server starts. The state vocabulary and the attention/active pre
     leads **`selectKnownChatTitle`** (the palette's chat name): when the host sends it, it wins — `""` reads
     as unnamed, so a stale tab name or history row cannot outlive a rename or clear that happened while
     this client was away — and only a record from an older host without the field falls back to the named
-    layout tab, then the history row.
+    layout tab, then the history row. **`selectChatPersisted`** says whether a chat has a session file
+    for a reader of past sessions: pi writes the file with the first user or assistant message, so it is a
+    known first prompt, else a loaded user or assistant turn (a turn without a readable prompt, such as a
+    review package, still counts); `selectOpenChatTitles` supplies review destinations from that workspace’s open chats and their display names; `selectPersistedChatTabs` lists a workspace's chat tabs that hold one
+    (by session id, for `useShallow`) and `selectChatWorkspaceSession` the first such chat of a chat
+    workspace — the shell's chat actions are offered only there ([[submodule-web-shell]]).
     `SessionRuntime.hostState` is installed with transcript hydration and by state pushes delivered after Pi
     events. A result is **read when it is seen**, not on a gesture: `selectReadyCompletionAck` returns the
     exact unread completion id only while the connection is current, the runtime is synced to this
@@ -352,7 +431,7 @@ re-read while a server starts. The state vocabulary and the attention/active pre
     `selectChatAttended` holds — the chat is the selected tab of the last-focused center group in the active
     workspace and no history overlay obscures it or is requested for it (a pending
     `historyOpenRequest` must not let the focusing jump acknowledge before the overlay mounts). `ChatTranscript` adds the facts the store cannot know (the window
-    has focus and is visible; no Resources inspector or modal layer covers the transcript; it follows the latest edge) and acknowledges once all hold.
+    has focus and is visible; no modal layer covers the transcript; it follows the latest edge) and acknowledges once all hold.
     The condition is continuous, so it needs no recorded activation, pending cold-connection gesture or
     tick ordering: a result that arrives while the user follows clears at once, scrolling back to the latest
     edge clears it later, and an unfocused window keeps it lit (and notifying) until the user returns. The
@@ -391,8 +470,8 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   chat or its dependent documents, and queues a resource-removal intent. The shell layout integration
   removes every matching chat placement and session-backed plan reference through its pure mutation path,
   then reconciles local attention in the same transition. Until then the tombstone renders no body, so a
-  stale local reference cannot recreate or hydrate the session. **`noteClosedChats`** and
-  **`hydrateSession`** reject tombstoned session ids, so
+  stale local reference cannot recreate or hydrate the session. **`noteClosedChats`**,
+  **`hydrateSession`** and **`installSessionRuntime`** reject tombstoned session ids, so
   stale `session.list` / `session.getMessages` results already in flight cannot recreate a deleted chat;
   the tombstone survives workspace teardown because an older read can still settle afterward. The
   active-workspace hydration pass snapshots **`selectWorkspaceSessionIds`** before each `session.list`; when
@@ -405,8 +484,12 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   sessions remain discoverable in history without opening a tab—the
   live summary's `lastSettlement` is authoritative when present; otherwise only a failure on
   the persisted transcript's final conversational message is current (historical `length` attempts followed
-  by later work must not become stale warnings). Hydration is a no-op if a runtime already exists, so a
-  live/ahead chat is never clobbered. **`reconcileSession(summary, hydrated, expectedEventRevision,
+  by later work must not become stale warnings). Passive hydration (`activate: false`) is a no-op if a runtime
+  already exists, so a live/ahead chat is never clobbered; an explicit open (`activate: true`) over an installed
+  runtime keeps that runtime and only places the chat tab. **`installSessionRuntime`** installs the same runtime
+  alone — no chat cache entry, placement or open — for a resource tab whose source chat has no tab; it does
+  **add the chat's missing history entry** from the transcript summary (title, first prompt, updated time), so a
+  Reopen or Show in chat before the catalog answers names the chat by its real title. **`reconcileSession(summary, hydrated, expectedEventRevision,
   connectionGeneration)`** is the separate authoritative path for an existing runtime after successful
   compaction or reconnect. It compare-and-installs only at the expected Pi-event revision, rejects a removed
   workspace/session or cross-workspace identity, replaces turns/tool results/ask answers/queue/model/thinking
@@ -416,7 +499,9 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   only while the returned summary is still streaming. The
   pure **`reduceSessionEvent`** folds a `PiEvent` into a runtime. Every `message_end`, `compaction_end`,
   `agent_settled`, and `entry_appended` of a spend- or context-bearing entry (`usage`, `compaction`,
-  `branch_summary`, `context_edit`) also advances `statsRefreshTick`, even when that event changes no rendered turn, so a
+  `branch_summary`, `context_edit`) also advances `statsRefreshTick` — as do `invalidateSessionStats` once Pi
+  accepts a model switch and `markSkillsSynced` once a resource reload settles, neither of which any event marks
+  — even when that event changes no rendered turn, so a
   finalized Pi usage/context boundary cannot be lost behind presentation filtering or a batched
   `isStreaming` false→false endpoint. **`handlePiEvents` folds an ordered batch in one atomic store write
   while incrementing each affected runtime's revision once per event, even for a UI-ignored event**, because
@@ -442,9 +527,17 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   banner a session error gets — an extension crash must not read as chatter); every other level stays a
   `system` turn. Level is the *only* input, so the host's own error notifies ride the same road: the
   `Review send failed: …` that `host/handlers` publishes after a rolled-back send renders as that banner
-  too. That is deliberate — a send that silently rolled back is exactly what a user must not scroll past. A **fire-and-forget** ext-UI frame (`notify`/`setStatus`/`setWidget`/`setTitle`/`notice`)
+  too. That is deliberate — a send that silently rolled back is exactly what a user must not scroll past.
+  `setEditorText` / `pasteToEditor` never write `draft` themselves: they leave the addressed runtime one
+  pending **`composerEdit`** (`{ id, kind: "replace" | "paste", text }`) for that chat's composer to apply
+  through its own edit path, so a replacement also ends the composer's template-slot session and a paste
+  lands at its caret. Pending edits fold: a replacement supersedes everything before it and a paste
+  appends to the pending text, which is what applying them one by one would produce.
+  `consumeComposerEdit(sessionId, id)` clears the edit only while it is still that one. A runtime whose
+  chat is not shown keeps the edit until its composer mounts. A **fire-and-forget** ext-UI frame
+  (`notify`/`setStatus`/`setWidget`/`setTitle`/`setEditorText`/`pasteToEditor`/`notice`)
   that has **no runtime to land in** is held in **`extUiOrphans`** (bounded, newest 64) instead of being
-  dropped, and **both** runtime-installing actions — `openChatSession` *and* `hydrateSession` — drain that
+  dropped, and **every** runtime-installing action — `openChatSession`, `hydrateSession` and `installSessionRuntime` — drains that
   session's frames through the shared `replayExtUiOrphans` the moment its runtime exists. The admission
   test is **"no runtime"**, not "unknown session": every kind except `setTitle` is reduced by
   `withRuntime`, so a session that merely has a tab or a `closedChats` entry would pass a "do we know it"
@@ -508,7 +601,8 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   `beginLogin` response. **`beginLogin(loginId, providerId, target?)`** opens the login, preserving a
   matching frame-created dialog (the frame can beat the response) and refusing to overwrite a different
   active login. Workspace removal retires its targeted MCP dialog; late start responses and frames for
-  tombstoned workspaces cannot recreate it or strand the global login slot.
+  tombstoned workspaces cannot recreate it or strand the global login slot. A target without a
+  `workspaceId` (an MCP sign-in started with no workspace open) is never tombstoned.
   **`applyLoginFrame(push)`** folds an inbound `provider.login` frame (creating `activeLogin`
   if the frame arrived first; ignoring frames for a different live login); both keep an MCP
   push's `target`, which is how Providers and MCP settings each open only their own logins,
@@ -518,12 +612,19 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   provider's finished (success/error) target-less login. A terminal frame for a login this client does not
   hold opens nothing (a superseded login's error reaches every client); it is kept as **`unheldLoginFrame`**
   so `beginLogin` can replay it when it was this client's own fast failure beating the start response. The **settings surface** state — **`settingsOpen`** +
-  **`settingsSection`** (a const-object enum: `Providers`/`Models`/`Mcp`/`Github`/`Appearance`/`Chat`/`Layout`/`Keyboard`/`Updates`/`Terminal`/`Workspaces`/`Templates`/`Notifications`/`Privacy`/`Feedback`/`Extensions`;
-  the `LineWidth` and `Review` keys are retained so old deep links still type-check but are not navigation
-  sections — `panels/settingsNav` resolves them to an available section, and their controls now live in
-  Chat/Appearance and Models) with **`openSettings(section?)`** (deep-links to a section, defaults to Providers) /
-  **`closeSettings()`** / **`setSettingsSection()`** — lives here so the top-bar gear, Welcome provider
-  warning, and update-ready shell affordance can deep-link without prop-drilling. The optional Update key is navigation only. Native
+  **`settingsSection`** (a const-object enum: `Providers`/`Models`/`Subagents`/`Mcp`/`Github`/`Appearance`/`Text`/`Chat`/`Layout`/`Keyboard`/`Updates`/`Terminal`/`Workspaces`/`Templates`/`Notifications`/`Privacy`/`Feedback`/`Extensions`/`Skills`/`Environment`/`Voice`/`Language`;
+  the retired `Artifacts`, `LineWidth` and `Review` keys stay so old deep links still type-check, and
+  **`RETIRED_SETTINGS_SECTIONS`** names where each moved — Layout, Text and Models — for `panels/settingsNav`
+  to resolve) with **`openSettings(section?, settingId?)`** / **`closeSettings()`** / **`setSettingsSection()`**
+  — lives here so the top-bar gear, Welcome provider warning, and update-ready shell affordance can deep-link
+  without prop-drilling. Without a section, `openSettings` reopens the remembered one: `closeSettings` keeps
+  `settingsSection`, in memory only, so the first open of a page load is Providers. A `settingId` (a
+  `panels/settingsCatalog` id, or `shortcut:<command>`) is stored as **`settingsTarget`** in the same update;
+  the dialog takes it once with **`consumeSettingsTarget()`**, which returns and clears it, and a close or an
+  open without one clears it too. The client-local preference defaults the store starts from
+  (`doubleShiftSearch`, `markdownOutlineSide`, `terminalCopyOnSelect`, `composerCollapse`,
+  `resourcesCardPinned`, `resourcesCardEdge`) are one constant,
+  **`CLIENT_PREFERENCE_DEFAULTS`**, which Settings' Reset reads too. The optional Update key is navigation only. Native
   updater snapshots/actions remain in `updates`' shell-local hook state; the optional **`hostUpdate`** lifecycle
   snapshot is host domain state, installed atomically from `server.welcome` or replaced by the one
   `host.updateAvailable` push. It remains visible through a temporary disconnect; a later welcome replaces or
@@ -532,11 +633,25 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   and an aggregate attention notification ([[submodule-web-notifications]]) open the same instance;
   **`searchSession`** advances on every `openSearch()`, so a notification click on an already-open palette
   remounts it on the empty query (its Waiting view). The palette's query, scope and selection are its own
-  component state, never store state. The
+  component state, never store state. The ephemeral **`shortcutsOpen`** plus **`openShortcuts()`** /
+  **`closeShortcuts()`** is the keyboard-shortcuts dialog's render flag ([[submodule-web-shell]]), so its
+  chord, the rail icon and the palette row open the one instance; its filter and section order stay
+  component state. The
   client-local **`doubleShiftSearch`** + **`setDoubleShiftSearch()`** mirror the double-Shift preference
   `search` persists through the stable preference adapter (not host config: Sticky Keys and single-Shift
   IME conflicts belong to the client — the desktop adapter keeps it per backend profile and window, a
-  browser per endpoint). The
+  browser per endpoint). **`terminalCopyOnSelect`** + **`setTerminalCopyOnSelect()`** follow the same
+  rule for the terminal's copy-on-select switch, persisted by `shell`'s `terminalCopyOnSelectPreference`:
+  the clipboard it writes belongs to the viewing device, so it is never host config.
+  **`composerCollapse`** (default on) + **`setComposerCollapse()`** are the same kind of switch for the chat's
+  idle island ([[submodule-web-chat]]), persisted by `shell`'s `composerCollapsePreference`: how much room the
+  message box takes is a presentation choice of the viewing client. **`resourcesCardPinned`** (default
+  off) + **`setResourcesCardPinned()`** are the Resources card's Pin, one value for every chat (user-settled),
+  persisted by `shell`'s `resourcesCardPinPreference`; it has no Settings row (the card's Pin is its
+  control), but Reset knows it like the other client keys. **`resourcesCardEdge: "header" | "bottom"`**
+  (default header) + **`setResourcesCardEdge()`** are Settings › Chat › Background work card, persisted by
+  `shell`'s `resourcesCardEdgePreference`; only newest first reads it, through
+  **`selectResourcesCardEdge`** (oldest first is always `bottom`). The
   ephemeral **`notificationPromptOpen`** plus **`openNotificationPrompt()`** / **`closeNotificationPrompt()`**
   is the client-local render flag for the attention-notification permission preface (cadence/snooze and the
   trigger live in [[submodule-web-notifications]], never the store). The
@@ -558,15 +673,22 @@ re-read while a server starts. The state vocabulary and the attention/active pre
   readiness edge avoids a second derived config-hydration flag; after the first welcome, disconnect/reconnect
   keeps the last authoritative config while a later welcome can replace it. **`terminalReplayKb: number`**,
   **`terminalWindowsShell: TerminalWindowsShell`**, **`composerGrowthLimit: ComposerGrowthLimit`**,
+  **`questionPanelHeight`** (an invalid or absent value reads as the contracts default),
   **`chatLineWidth` / `fileLineWidth`**, their independent **`chatLineWidthBounded` /
-  `fileLineWidthBounded`** switches, **`customLayoutPresets: LayoutPreset[]`**,
+  `fileLineWidthBounded`** switches, **`voiceInputEnabled`** (absent from an older host reads as on),
+  **`customLayoutPresets: LayoutPreset[]`**,
   optional **`defaultModel: WireModel` / `defaultEffort: ThinkingLevel`** for new chats, the picker's
   **`favoriteModels` / `recentModels: WireModel[]`** (defaulting to `[]` so a pre-v77 host reads as "none"),
   **`analyticsEnabled: boolean`**, **`analyticsConsentConfirmed: boolean`**,
   **`notificationsEnabled: boolean`** (the attention-notification master toggle),
   **`subagentsEnabled: boolean`**, **`subagentMaxConcurrent: number`**, **`disabledExtensions: string[]`**
   (defaulting to `[]` so a pre-v82 host reads as "all on"), **`extensionSettings: ExtensionSettingValues`**
-  (defaulting to `{}` so a pre-v105 host reads as "every declared default"), **`jbcentralQuotaEnabled: boolean`**,
+  (defaulting to `{}` so a pre-v105 host reads as "every declared default"),
+  **`pullRequestFilters: Record<string, PullRequestFilter>`** (valid entries only; written through
+  `transport`'s `rememberPullRequestFilter`, which sends one project's filter), **`keybindingOverrides:
+  KeybindingOverrides`** (the host's `keybindings` map as sent, any non-object `{}`; the resolver in
+  [[submodule-web-keybindings]] drops what it cannot use and `shell` ignores it below v123),
+  **`jbcentralQuotaEnabled: boolean`**,
   **`jbcentralQuotaRefreshSeconds: number`**, and **`onboardingDismissed: boolean`** (absent ⇒ `false`) ride the same `applyConfig` fold (host-owned, fieldwise
   defaulted/validated from the contracts helpers so an older or malformed host snapshot cannot poison
   the store). `terminalWindowsShell` narrows through `isTerminalWindowsShell` and otherwise uses
@@ -581,14 +703,17 @@ screen, after `onboardingDismissed` is already persisted, until a project opens 
 cold-start-shaped store (capable host, not dismissed, no open or recent projects). Project Home reads the same
 selector to hide its Projects rail and pane, so onboarding has the whole window. Persisted preference priming
   and final choice updates converge through `applyConfig`; the dialog's visual draft remains component-local.
-  **`chatMessageOrder: ChatMessageOrder`** and **`streamingResponseMovement:
-  StreamingResponseMovement`** are instead client-local presentation preferences, hydrated together by
+  **`chatMessageOrder: ChatMessageOrder`** is instead a client-local presentation preference, hydrated by
   the chat preference seam from host-qualified browser localStorage or the native shell's injected
-  backend-profile/window-scoped adapter. Message order defaults oldest-first; movement defaults to
-  `{ settle: 75, trigger: 100 }`. `setChatMessageOrder` / `setStreamingResponseMovement` change them
-  without a server round trip, and `applyConfig` can never overwrite either. `ChatView` projects each
-  runtime from order without rewriting canonical turns and passes the movement window into its sole scroll
-  controller. **`hiddenModels: ModelRef[]`** (`{ provider, id }` pairs) is a client-local model visibility
+  backend-profile/window-scoped adapter. It defaults oldest-first. `setChatMessageOrder` changes it
+  without a server round trip, and `applyConfig` can never overwrite it. `ChatView` projects each
+  runtime from order without rewriting canonical turns. **`markdownOutlineVisible: boolean | null`**
+  (`null` until the reader shows or hides the Markdown outline) and **`markdownOutlineSide: "left" |
+  "right"`** (default right) are client-local the same way: `shell/markdownOutlinePreference` hydrates and
+  persists them, `setMarkdownOutlineVisible` / `setMarkdownOutlineSide` change them, and `applyConfig` never
+  touches them. **`diffWrapLines: boolean`** (default false) is another client-local reading preference:
+  `shell/diffWrapPreference` hydrates and persists it, `setDiffWrapLines` changes it without a host round trip,
+  and `applyConfig` never overwrites it. **`hiddenModels: ModelRef[]`** (`{ provider, id }` pairs) is a client-local model visibility
   preference with pure **`hydrateHiddenModels(list)`** / **`setModelVisibility(model, visible)`** /
   **`toggleModelVisibility(model)`** actions; the store touches no storage — `chat/modelVisibility`
   hydrates and persists it, and `applyConfig` can never overwrite it. **`selectPickerModels(models,
@@ -600,7 +725,9 @@ selector to hide its Projects rail and pane, so onboarding has the whole window.
   **toast queue** — **`toasts: Toast[]`** (oldest-first) with **`pushToast(toast) → id`** / **`dismissToast(id)`**
   and the ergonomic **`toast.error/success/warning/info(message, title?)`** helpers (wrap `pushToast` so a non-React
   call site — a `.catch` in a fire-and-forget wire call — can fire one) — lives here so any surface can raise
-  a transient notification. A toast may additionally carry `durationMs` and one `{ label, onClick }` action;
+  a transient notification. A toast may additionally carry `durationMs`, one `{ label, onClick }` action and a
+  `slot`: a toast pushed into a slot replaces the slot's live toast under a fresh id, so its timer and
+  entrance restart (the page-zoom toast, so each zoom step replaces the last);
   `panels/Toaster` renders that action through Radix `ToastAction` and otherwise owns timeout/swipe closure
   (errors persist until dismissed). `pushToast` **coalesces an identical actionless live toast** (same
   variant/title/message/duration — a retried failure returns the existing id instead of stacking a twin),
@@ -612,6 +739,16 @@ selector to hide its Projects rail and pane, so onboarding has the whole window.
   complementing `appendErrorTurn` (which handles the in-chat case).
   **`packagesVersion`** + **`bumpPackagesVersion()`** is the same shape for installed pi packages: the
   transport bumps it on `packages.changed`, and `panels/ExtensionsSettings.tsx` re-lists off it.
+  **`extensionCatalog`** (`ExtensionCatalogRead`: the host's `extension.list`, `loading` or `failed`) is the
+  one copy of the extension catalog — built-in and installed rows — written whole by
+  **`installExtensionCatalog`** from `transport`'s `refreshExtensionCatalog`. `installWelcomeSnapshot` resets it
+  to `loading` only when the welcoming host's protocol differs from the previous welcome's, so a reconnect
+  to the same host keeps the rows on screen until the new list lands. Its selectors:
+  `selectBuiltinExtensions` (the Extensions page's built-in items — every row of an older host, `kind: "builtin"`
+  from v131), `selectInstalledExtensions` (installed rows in host order), `selectInstalledWebHalves` (the
+  `{ name, url, styles?, shadowed?, serverTools? }` set (`serverTools` is the entry's `tools`, the names its server half registers) the page must have loaded — switched-off ones included — `null` while unknown,
+  empty for a host older than v131), and the gates `selectSupportsInstalledExtensions` (v131) and
+  `selectSupportsExtensionBrowse` (v132).
   **`disabledPackages: string[]`** mirrors `disabledExtensions` from the settings broadcast; the
   Extensions page uses it only to compute the next whole list for `settings.update` — what a package
   row *shows* is the catalog's `enabled` (the host's effective state, which a `packages.changed` push
@@ -671,7 +808,8 @@ components. The **Skills-reload badge** rides the same tick without a separate s
   dimension, and neither identity may outlive the content it describes. The transient
   A **`reveal-tool` `LayoutIntent`** is the arrangement-agnostic request to reveal/focus a singleton
   side tool; the shell layout integration consumes it and resolves the tool's current saved location.
-  **`changesRequest`** and **`specRequest`** add an optional path/item target to that reveal and carry a
+  **`changesRequest`** and **`specRequest`** (with an optional `line` to open the spec at) add an
+  optional path/item target to that reveal and carry a
   browser-local request-time center destination without exposing layout concerns to feature views. Async
   resolution carries the local
   destination group's navigation-clock stamp captured at click time: if later attention overtakes it, the
@@ -687,7 +825,14 @@ components. The **Skills-reload badge** rides the same tick without a separate s
   the re-read found no change** — most fs ticks touch no spec, and a fresh identity would invalidate
   `ChatView`'s matcher memo and re-derive every open chat's whole transcript about once a second.
   **`openDoc(tab)`** caches and places either a resolved **`DocTab`** or a **`PlanTab`** (`kind: "plan"`,
-  id `${workspaceId}:plan:${sessionId}` — one page per chat, re-open focuses). Local placement persistence
+  id `${workspaceId}:plan:${sessionId}` — one page per chat, re-open focuses) or an **`ExtensionTab`**
+  (`kind: "extension"`, an extension panel with its `titleKey` and flat string `params`; always a keep,
+  one per (extension, panel, params) by resource identity, so a re-open focuses it; no session, so
+  `editorSessionId` is `null`). A **`ResourceTab`** (`kind: "resource"`, one chat resource's detail —
+  `sessionId` + `resource` + `resourceId`, id `resourceTabId(...)`) opens through `openTab` like a file: it
+  is preview-eligible, `editorSessionId` is its chat's, so it is pruned with that chat's session (deleted, or
+  missing from the host catalog) — closing the chat *tab* keeps it, and
+  `selectLayoutTabPreview` tells whether a tab is its group's preview. Local placement persistence
   keeps only resolver kind + durable session identity, never cached content. `PlanPane` reads the host-owned
   plan live, so the page has no snapshot to go stale. **`DiffTab`** is one renderer-dispatched changed file over **one diff scope** (id `${workspaceId}:diff:${scopeKey}:${path}` — one tab per *(file,
 scope)*: **the scope is part of a tab's identity**, because a tab's content must never change meaning
@@ -709,9 +854,20 @@ target's diff under the new target's label; the cached value is what the mount c
 and `DiffTab` share `rendererId` plus opaque `viewState`, written by workspace-explicit `setTabRenderer`
 and `setTabViewState` so an unmount callback settling after a workspace switch still updates its owning tab.
 The registry owns view-state interpretation; changing renderer or phone/desktop implementation drops the
-prior opaque state, and each implementation rejects state it cannot interpret. Diff-only presentation keeps
+prior opaque state, and each implementation rejects state it cannot interpret. A `FileTab` may also carry
+a **`reveal`** (`FileReveal`: `line`, optional `column` / `length`, and a `tick`) written by
+`revealFileTab(workspaceId, path, at, rendererId?)` — the open-at-a-line request Find in Files makes
+after `openFileInTab`: it finds the workspace's file tab by path, bumps `tick` so the same line reveals
+again, and when a renderer id is named switches the tab to it (dropping the opaque `viewState`, as
+`setTabRenderer` does) so a Markdown or HTML file opens at its source line. The pane forwards it to the
+renderer, which reports the `tick` it applied; **`clearFileTabReveal(workspaceId, id, tick)`** then drops
+the reveal (only while it still carries that tick, so a newer reveal survives), so a remount restores the
+tab's saved `viewState` instead of jumping back to the hit. Like `rendererId` and `viewState`, the reveal
+lives only in this client's tab cache, never in the persisted layout document. Diff-only presentation keeps
 `view` split|inline via
-`setDiffTabView` (split by default) and `ignoreWhitespace` via `setDiffTabIgnoreWhitespace`. Legacy persisted
+`setDiffTabView` (an explicit user choice; absent means the pane adapts to its width) and
+`ignoreWhitespace` via `setDiffTabIgnoreWhitespace`. Automatic layout never writes this field, so a
+manual choice remains with that tab across resizing and remounts. Legacy persisted
 `view` on file documents and `rendered` on diff documents are outside the accepted cache shape and are
 ignored on read; no migration state exists. Opened by `ChangesPanel` at the `keep` intent (double click /
 *Open as tab*); a single click opens the **`ChangesTab`** instead. **`ChangesTab`** (`kind: "changes"`, id
@@ -763,18 +919,54 @@ Files tree's remembered look per workspace: All-mode `expanded` folders, Changed
 folders (one set for every scope), `scroll` per view (`all` / `changedList` / `changedTree`, each tagged with
 the scope and compare target it belongs to, so another scope or target branch starts at the top), and `seenActivePath`. **`revealInFiles`** expands
 every ancestor of a path and records it as seen in one write, so the auto-reveal can tell on return whether
-the active file changed meanwhile; every write is idempotent (an unchanged view keeps its identity) and a
+the active file changed meanwhile; **`revealFolderInFiles(workspaceId, path)`** is the explicit folder
+reveal (a terminal folder link) in one write — `filesMode: "all"`, the folder and its ancestors expanded, a
+`reveal-tool` intent for **Files**, and the transient **`filesRevealRequest`** (`{ workspaceId, path }`,
+dropped with its workspace in `applyWorkspaceRemoved`, cleared by **`clearFilesRevealRequest`** once the tree
+has taken it, and dropped by a store subscription as soon as another workspace — or none — becomes active, so
+a request whose Files panel never mounted cannot fire later), leaving `seenActivePath` alone; every write is idempotent (an unchanged view keeps its identity) and a
 removed workspace's view is dropped in `applyWorkspaceRemoved`. Persistence lives outside the store, in
-`panels/filesTreeState`. **`selectActiveFilePath`** is the path of the active file or diff tab, else `null`.
+`panels/filesTreeState`. **`fileClipboard`** (`setFileClipboard`) is the in-app clipboard Files and
+Artifacts share: one `{ workspaceId, path, cut? }`, where `cut` turns the next Paste into a move;
+session-only, dropped in `applyWorkspaceRemoved` with its workspace.
+The Artifacts tool's slices are per workspace: **`artifactsByWorkspace`** (`setWorkspaceArtifacts`, the
+host's `artifacts.list` snapshot), **`artifactsTickByWorkspace`** (`noteArtifactsChanged`, bumped by the
+`workspace.artifactsChanged` nudge and read through `selectArtifactsTick`) and **`artifactsSeenByWorkspace`**
+(`markArtifactsSeen`, a watermark that only moves forward; the first snapshot of a workspace seeds it) and
+**`artifactsTreeExpandedByWorkspace`** (`setArtifactsTreeExpanded(workspaceId, paths, expanded)`,
+`collapseAllArtifacts`; the Tree view's open folders), all dropped in `applyWorkspaceRemoved`, plus the
+app-wide **`artifactsShowIgnored`** toggle and **`artifactsView`** (`setArtifactsView`, `"outputs" |
+"smart" | "list" | "tree"`, `null` until the user picks one); the seen watermarks, the open folders (Smart's
+group and chip ids included), the toggle and the view hydrate from per-client preferences
+(`hydrateArtifactsPreferences`). **`selectArtifactsView`** resolves the view the panel shows (an explicit
+choice while it is offered, else Outputs when **`selectArtifactOutputsOffered`** — host v128 and the
+`outputs` extension, `OUTPUTS_EXTENSION`, not in `disabledExtensions` — else Smart when
+**`supportsArtifactRoles`** holds, else List), and **`selectArtifactsRoundFilter`** maps it to what the
+chat divider's artifacts chip lists (`published`, `results` or `all`).
+**`pasteIntoComposer(sessionId, text)`** (Artifacts' Mention in chat) applies the same composer edit an
+extension's `pasteToEditor` request does, so both paste at the caret the same way.
+**`selectActiveFilePath`** is the path of the active file or diff tab, else `null`.
 **`diffScopeByWorkspace`** + **`setDiffScope(workspaceId, scope)`** hold *what* each workspace's Changes
 panel is diffing (read through **`selectDiffScope`**, which defaults to the shared, referentially stable
 `BRANCH_SCOPE`); keyed **per workspace**, not app-wide like `changesView`, because a scope belongs to that
 branch's review — a commit sha means nothing in another worktree — and dropped with the workspace in
-`applyWorkspaceRemoved`. The transient **`chatLocationRequest`** — the history-search jump
+`applyWorkspaceRemoved`. **`panelViewStatesByWorkspace`** is the extension tabs' view state, one JSON-like value per tab (its
+resource identity) under the workspace, written by **`savePanelViewState`** (an `undefined` value forgets
+it) and read through `getState()` (`selectPanelViewState`) when a panel mounts — a save re-renders
+nothing. A save whose owner is gone writes nothing: a key with no tab of that identity left in the
+workspace's view is refused in that one action, so a panel's unmount flush after its tab closed cannot
+write the key back. `closeTab` drops a cached extension tab's value, **`dropPanelViewState`** drops a
+closed tab's by its identity (the shell calls it on every committed extension-tab close, since a tab
+restored from the layout has no cache), and `applyWorkspaceRemoved` drops the workspace's entries.
+`layoutState` persists the values with the layout, and `hydrateLocalLayoutState` installs the ones it
+read back (`panelViewsByWorkspace`) under any saved since the page loaded
+([[submodule-web-shell-layout-state]]). The transient **`chatLocationRequest`** — the
+  history-search jump and an extension panel's *Open in chat* (`PanelHost.openChat` with an anchor)
   deep link; the requester activates the target project+workspace, the workbench shell integration
   opens/hydrates the target
   chat, `ChatView` consumes + clears — is **`ChatLocationRequest { workspaceId, projectId, sessionId,
-  messageIndex, anchorText, navigation? }`**, set by **`requestChatLocation(req)`** (which captures and
+  messageIndex, anchorText, toolCallId?, approximate?, navigation? }`** (`toolCallId` asks for that call's
+  row, `approximate` marks an anchor that is the nearest shown ancestor), set by **`requestChatLocation(req)`** (which captures and
   advances an already-hydrated destination group's local clock *before* switching workspaces, and sets `selectedProjectId` +
   `activeWorkspaceId` **atomically**, the same invariant `activateWorkspace` upholds, since the target chat
   can live in a different project/workspace than the one the search ran from — the caller
@@ -790,8 +982,27 @@ branch's review — a commit sha means nothing in another worktree — and dropp
   and the intent carries the chat resource so a cache/placement id alias (including an id collision resolved
   by placement-only minting) still selects semantically. That selection deliberately does not focus the tab,
   because the mounted history query owns focus. The shell updates the group's local attention so the target
-  body mounts and consumes the request without publishing a structural snapshot. The `EditorTab` (`FileTab`
-  | `ChatTab` | `DocTab` | `DiffTab` | `ChangesTab` | `PlanTab`) + `TerminalTab` + `ClosedChat` + `SessionRuntime` types.
+  body mounts and consumes the request without publishing a structural snapshot. The third sibling,
+  **`composerFocusRequest { workspaceId, sessionId | null, navTick, dismissHistory? }`** — set by
+  **`requestComposerFocus(workspaceId, sessionId?, { dismissHistory? })`**, cleared by
+  **`clearComposerFocusRequest()`** or, by the chat that takes it,
+  **`serveComposerFocusRequest(sessionId, waitingToolCallId)`**, which in the same write records the call
+  that chat's host was waiting on (the chat derives it; the store imports no `chat` code) as its
+  runtime's `composerFocusWonOver`, so **`selectQuestionMayClaimFocus(sessionId, toolCallId)`** denies the
+  focus claim to that question alone, across the chat's remounts ([[submodule-web-chat]]) —
+  carries a palette pick's "type next" intent to the destination chat. It is stamped with the workspace's
+  navigation tick instead of queuing a selection, so it never changes which tab shows:
+  **`selectComposerFocusRequested`** holds only while that workspace is active, its tick is unchanged (a counted tab
+  switch or another navigation expires it), the session matches when one is named, and the chat is attended
+  (`selectChatAttended`; with `dismissHistory` — the `Mod+L` chord — its own history overlay does not count,
+  `selectChatAttended(..., { ignoreHistory: true })`). A chat that mounts late (hydration, a route target opening its tab) still takes it.
+  **`selectComposerFocusRequestStale`** marks a request that can no longer be consumed: its workspace is no
+  longer active, its tick moved, or the destination's layout is loaded and its attended center tab is
+  something other than the requested chat. It waits while the layout or the attended tab is still missing,
+  and while a chat row's route target for that session is pending. A request left waiting for a chat that
+  appears later through an unrelated path (another group taking focus, a closed tab) would steal focus from
+  whatever the user was doing, so the shell drops a stale request as soon as the destination settles. The `EditorTab` (`FileTab`
+  | `ChatTab` | `DocTab` | `DiffTab` | `ChangesTab` | `PlanTab` | `ExtensionTab`) + `TerminalTab` + `ClosedChat` + `SessionRuntime` types.
   (Chat *render* types + renderers live in the `chat` module.) The pure context
   selectors in `selectors.ts` resolve the active `Workspace`, its owning project id, and the shell's context
   project from those canonical ids and collections; derived active-project state is never stored separately.
@@ -803,8 +1014,25 @@ branch's review — a commit sha means nothing in another worktree — and dropp
   identities from its supplied document + local attention, while host attachment remains exclusive per terminal),
   `selectActiveWorkspaceProjectId`, `selectHistoryTarget` + `HistoryTarget` (the shell's `Ctrl+R` routing
   target: the locally selected chat resource, or the workspace's newest chat otherwise),
-  `selectContextProject`, the layout placement selectors (recursive center plus left/right/bottom auxiliary
-  groups), `selectAttentionCenterTab` (the selected resource in local last center focus),
+  `selectContextProject`, **`selectContextRepoProject`** (the repository new work is created in — the
+  context project unless it is the Chats container, else the selected or first repository; the dialog,
+  `Mod+N` and the palette read this one), the **chats without a project** selectors — `isChatWorkspace`,
+  `isChatsContainer`, `selectRepoProjects` (every repository listing and fallback, incl.
+  `reconcileProjectNavigation`'s project loss), `selectChatsContainer`, `selectChatWorkspaces` (newest
+  activity first), `selectChatWorkspaceTitle` (the host's `SessionStateRecord.title`, also the first
+  answer of `selectKnownChatTitle`), `selectChatWorkspaceFirstPrompt` (the conversation's
+  `selectChatFirstPrompt`, for the unnamed chat's label), `selectActiveRepoWorkspaceId` (the active
+  workspace unless it is a chat, for repository-scoped settings such as pi packages), `selectHasTextSearchScope` (Find in Files has a
+  root: the active workspace, else a context project that is not the Chats container), `supportsProjectlessChats`; the `chatContinuations` slice
+  (`applyChatContinuation` from the `chat.continuation` push or a status read — host-owned phases by
+  operation id, read by the transcript's continuation card and by `chat/continuations`' follow and
+  reconnect reads) and
+  `initiatedContinuations` (`noteInitiatedContinuation` / `forgetInitiatedContinuation`: the gestures
+  this client made, the only ones it follows) — the layout placement selectors (recursive center plus left/right/bottom auxiliary
+  groups), `selectLayoutToolShowing` (a tool is its group's selected tab in an unfolded pane of a visible
+  region — whether Review or Resources shows), `selectAttentionCenterTab` (the selected resource in local last center focus),
+  `isNavigationChange(state, previous)` (a change of the active workspace, the selected project or a counted
+  tab switch — what overtakes a pending palette pick, route restore or `chat`'s `openWorkspace`),
   `selectCurrentRouteChatTarget` (exact-chat intent only while its workspace and stamped navigation remain
   current), `selectSkillsStale`, **`selectDiffScope` + `BRANCH_SCOPE`** (what a workspace's
   Changes panel is diffing, defaulting to the shared branch-scope constant), **`selectDiffBaseRef`** (the ref
@@ -831,8 +1059,11 @@ branch's review — a commit sha means nothing in another worktree — and dropp
   `selectMcpRead` + `McpRead`, `selectMcpWorkspaceStarting`, `McpWorkspaceProjection`, `selectSupportsMcp`,
   and the resource helper `orderMcpResources`; `selectSupportsProjectTrust` (the
   `PROJECT_TRUST_PROTOCOL_VERSION` gate for the trust summary and the pi-level resource grant);
+  `selectSupportsServerFallbackRepair` (the `SERVER_FALLBACK_PROTOCOL_VERSION` gate for the chat's
+  rejected-fallbacks repair);
   `toast` (the fire-from-anywhere helper),
-  `Toast` (type), web-local frame/workspace-view/attention selectors and atomic actions, resource render-state types
+  `Toast` (type), the prompt-image draft model `newPromptImagesState` + `PromptImagesState` /
+  `PromptImage` / `PromptImageError` (`chat`'s `usePromptImages` shares it for dialog-local drafts), web-local frame/workspace-view/attention selectors and atomic actions, resource render-state types
   (file/diff/virtual-document/plan/chat), `TerminalTab`, `ClosedChat`, `SessionRuntime` +
   `EMPTY_RUNTIME` (ChatView's pre-creation fallback), `ChatLocationRequest` (type), `reduceSessionEvent`.
 - **Allowed deps:** `contracts` (`Project`/`Workspace`/`Model`/`ThinkingLevel`/`SessionStats`/
@@ -842,7 +1073,7 @@ branch's review — a commit sha means nothing in another worktree — and dropp
   `matchesWorktreePath`, `shallowEqualArrays` for the snapshot-identity guard, `userText` plus the skill
   invocation parser/matcher for user-message echo reconciliation, the MCP attention/active predicates; a
   leaf, so the edge adds no cycle); `chat`
-  (`ChatTurn`/`ToolResultState`, **type-only**); `auth` (`LoginState`, **type-only**); `transport`
+  (`ChatTurn`/`ToolResultState`/`AttachedImage`, **type-only**); `auth` (`LoginState`, **type-only**); `transport`
   (`ConnectionStatus`, **type-only**); `@thinkrail/locales` (default chat/terminal names, settled-reason
   copy and toasts, resolved when created); `zustand`.
 - **Forbidden:** `server`/`shared`/`pi`; importing `panels`, shell runtime (the web-local layout state edge is type-only), or transport runtime.

@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import type { AssistantMessage, TurnChangeSet } from "@thinkrail/contracts";
+import type {
+	AssistantMessage,
+	TurnChangeSet,
+	WorkspaceArtifactsSnapshot,
+} from "@thinkrail/contracts";
 import {
 	type ChatRow,
 	deriveRows,
+	liveRunStartMs,
 	matchTurnReceipt,
 	projectRows,
+	sessionRoundArtifacts,
 	stabilizeRows,
 	turnDivider,
 } from "./rows";
@@ -13,6 +19,7 @@ import type { ChatTurn, ToolResultState } from "./types";
 
 registerToolRenderer("primary-tool", () => null, { prominence: "primary" });
 registerToolRenderer("bare-tool", () => null, { chrome: "bare" });
+registerToolRenderer("suggest-tool", () => null, { composerSuggestions: () => ["Next"] });
 
 type Block =
 	| { type: "text"; text: string }
@@ -62,7 +69,7 @@ function assistant(
 }
 
 function done(id: string, endedAt = 0): ChatTurn {
-	return { kind: "system", id, text: "✓ Done", endedAt } as ChatTurn;
+	return { kind: "system", id, endedAt } as ChatTurn;
 }
 
 const tc = (id: string, name = "bash"): Block => ({ type: "toolCall", id, name, arguments: {} });
@@ -142,7 +149,7 @@ describe("deriveRows grouping", () => {
 			done("s1"),
 		];
 		const rows = deriveRows(turns, {}, false);
-		expect(kinds(rows)).toEqual(["user", "activity", "markdown", "system", "divider"]);
+		expect(kinds(rows)).toEqual(["user", "activity", "markdown", "divider"]);
 		const activity = rows[1];
 		if (activity?.kind !== "activity") throw new Error("expected one activity row");
 		expect(activity).toMatchObject({ id: "activity:t0", live: false });
@@ -177,7 +184,7 @@ describe("deriveRows grouping", () => {
 			done("s1"),
 		];
 		const rows = deriveRows(turns, {}, false);
-		expect(kinds(rows)).toEqual(["user", "activity", "markdown", "activity", "system", "divider"]);
+		expect(kinds(rows)).toEqual(["user", "activity", "markdown", "activity", "divider"]);
 		const first = rows[1];
 		const second = rows[3];
 		if (first?.kind !== "activity" || second?.kind !== "activity") throw new Error("bad rows");
@@ -203,15 +210,7 @@ describe("deriveRows grouping", () => {
 			done("s1"),
 		];
 		const rows = deriveRows(turns, {}, false);
-		expect(kinds(rows)).toEqual([
-			"user",
-			"activity",
-			"tool",
-			"activity",
-			"tool",
-			"system",
-			"divider",
-		]);
+		expect(kinds(rows)).toEqual(["user", "activity", "tool", "activity", "tool", "divider"]);
 		const primary = rows[2];
 		if (primary?.kind !== "tool") throw new Error("expected tool row");
 		expect(primary.toolCallId).toBe("v1");
@@ -322,14 +321,7 @@ describe("deriveRows compaction notices", () => {
 			done("s1"),
 		];
 		const rows = deriveRows(turns, {}, false);
-		expect(kinds(rows)).toEqual([
-			"user",
-			"activity",
-			"compaction",
-			"activity",
-			"system",
-			"divider",
-		]);
+		expect(kinds(rows)).toEqual(["user", "activity", "compaction", "activity", "divider"]);
 		expect(rows[2]).toMatchObject({
 			kind: "compaction",
 			id: "c1",
@@ -397,9 +389,9 @@ describe("deriveRows live trailing run", () => {
 			assistant("a2", [tc("t2")], { streaming: true }),
 		];
 		const rows = deriveRows(turns, {}, true);
-		expect(kinds(rows)).toEqual(["user", "activity", "system", "divider", "user", "activity"]);
+		expect(kinds(rows)).toEqual(["user", "activity", "divider", "user", "activity"]);
 		expect(rows[1]?.kind === "activity" && rows[1].live).toBe(false);
-		expect(rows[5]?.kind === "activity" && rows[5].live).toBe(true);
+		expect(rows[4]?.kind === "activity" && rows[4].live).toBe(true);
 	});
 
 	test("row and step ids are stable across streaming snapshots (fold-state keys)", () => {
@@ -433,14 +425,89 @@ describe("deriveRows live trailing run", () => {
 });
 
 describe("deriveRows dividers", () => {
-	test("a divider row closes the round at its ✓ Done marker (not at the next user turn)", () => {
+	test("a divider row closes the round at its done marker, which folds into it as the outcome", () => {
 		const turns = [user("u1", 1_000), assistant("a1", [tc("t1", "write")]), done("s1", 3_000)];
 		const rows = deriveRows(turns, {}, false);
-		expect(kinds(rows)).toEqual(["user", "activity", "system", "divider"]);
-		const divider = rows[3];
+		expect(kinds(rows)).toEqual(["user", "activity", "divider"]);
+		const divider = rows[2];
 		if (divider?.kind !== "divider") throw new Error("expected divider row");
-		expect(divider.data.toolCount).toBe(1);
+		expect(divider.data).toMatchObject({ outcome: "done", toolCount: 1, elapsedMs: 2_000 });
 		expect(divider.id).toBe("s1:divider");
+	});
+
+	test("an extension notice with text keeps its own system row", () => {
+		const notice: ChatTurn = { kind: "system", id: "n1", text: "Heads up" };
+		const rows = deriveRows(
+			[user("u1"), notice, assistant("a1", [text("ok")]), done("s1")],
+			{},
+			false,
+		);
+		expect(kinds(rows)).toEqual(["user", "system", "markdown", "divider"]);
+	});
+
+	test("a round a suggestions call ended is done after a reload too, with no closer to read", () => {
+		const outcomes = (turns: ChatTurn[], results: Record<string, ToolResultState>) =>
+			deriveRows(turns, results, false).flatMap((row) =>
+				row.kind === "divider" ? [row.data.outcome] : [],
+			);
+		const suggested = assistant("a1", [text("Fixed."), tc("s1", "suggest-tool")], {
+			stopReason: "toolUse",
+		});
+		const ok: ToolResultState = { status: "done", raw: {} };
+		expect(outcomes([user("u1"), suggested], { s1: ok })).toEqual(["done"]);
+		expect(outcomes([user("u1"), suggested], { s1: { status: "error", raw: {} } })).toEqual([null]);
+		const plainTool = assistant("a1", [text("Running."), tc("b1")], { stopReason: "toolUse" });
+		expect(outcomes([user("u1"), plainTool], { b1: ok })).toEqual([null]);
+	});
+
+	test("the divider outcome follows the round's last reply and closer", () => {
+		const outcomes = (turns: ChatTurn[], streaming = false) =>
+			deriveRows(turns, {}, streaming).flatMap((row) =>
+				row.kind === "divider" ? [row.data.outcome] : [],
+			);
+		const failed = assistant("a1", [text("hi")], { stopReason: "error" });
+		const closer: ChatTurn = {
+			kind: "error",
+			id: "e1",
+			text: "529",
+			failure: "error",
+			recovery: "try-again",
+		};
+		const notice: ChatTurn = { kind: "error", id: "e2", text: "rename failed" };
+		expect(outcomes([user("u1"), failed, closer])).toEqual(["error"]);
+		expect(outcomes([user("u1"), closer])).toEqual(["error"]);
+		expect(
+			outcomes([user("u1"), assistant("a1", [text("hi")], { stopReason: "length" }), done("s1")]),
+		).toEqual(["error"]);
+		expect(outcomes([user("u1"), assistant("a1", [text("hi")]), closer])).toEqual(["error"]);
+		expect(outcomes([user("u1"), assistant("a1", [text("hi")]), done("s1"), closer])).toEqual([
+			"error",
+		]);
+		expect(outcomes([user("u1"), assistant("a1", [text("hi")]), closer, done("s1")])).toEqual([
+			"done",
+		]);
+		expect(
+			outcomes([user("u1"), assistant("a1", [text("hi")], { stopReason: "aborted" }), done("s1")]),
+		).toEqual(["stopped"]);
+		expect(outcomes([user("u1"), assistant("a1", [text("hi")]), done("s1"), notice])).toEqual([
+			"done",
+		]);
+		expect(outcomes([user("u1"), assistant("a1", [text("hi")]), notice])).toEqual(["done"]);
+		expect(outcomes([user("u1"), failed, user("u2"), assistant("a2", [text("ok")])])).toEqual([
+			"error",
+			"done",
+		]);
+		expect(
+			outcomes(
+				[
+					user("u1"),
+					assistant("a1", [tc("t1")], { stopReason: "toolUse" }),
+					user("u2"),
+					assistant("a2", [text("on it")], { streaming: true }),
+				],
+				true,
+			),
+		).toEqual([null]);
 	});
 
 	test("a result after a settled round keeps that round's divider and opens its own round", () => {
@@ -585,7 +652,7 @@ test("turnDivider spans multiple assistant turns in the round and dedupes files"
 	expect(d?.elapsedMs).toBe(5_000);
 });
 
-test("turnDivider falls back to the last assistant timestamp when there is no ✓ Done marker (hydrated)", () => {
+test("turnDivider falls back to the last assistant timestamp when there is no done marker (hydrated)", () => {
 	const turns: ChatTurn[] = [
 		user("u1", 1_000),
 		assistantWithPaths("a1", [{ name: "write", path: "x.ts" }], 6_000),
@@ -649,6 +716,88 @@ test("turnDivider lets the spec side win a tie — a path reached by both routes
 	const d = turnDivider(turns, 2);
 	expect(d?.specs).toEqual([path]);
 	expect(d?.changedFiles).toEqual([]);
+});
+
+test("a round's artifacts are the ones a run of this chat created or changed within the round", () => {
+	const snapshot: WorkspaceArtifactsSnapshot = {
+		workspaceId: "w1",
+		dir: ".thinkrail/context",
+		outputs: null,
+		artifacts: [
+			{
+				path: ".thinkrail/context/mockups/a.html",
+				state: "live",
+				size: 1,
+				changedAt: 1,
+				firstSeenAt: 1,
+				role: "result",
+				published: true,
+				rounds: [
+					{ sessionId: "s1", startedAt: 1_500 },
+					{ sessionId: "s1", startedAt: 20_500 },
+				],
+			},
+			{
+				path: ".thinkrail/context/mockups/b.html",
+				state: "live",
+				size: 1,
+				changedAt: 1,
+				firstSeenAt: 1,
+				role: "result",
+				rounds: [{ sessionId: "s1", startedAt: 1_700 }],
+			},
+			{
+				path: ".thinkrail/context/mockups/_scratch/a.png",
+				state: "live",
+				size: 1,
+				changedAt: 1,
+				firstSeenAt: 1,
+				role: "working",
+				rounds: [{ sessionId: "s1", startedAt: 1_600 }],
+			},
+			{
+				path: ".thinkrail/context/other-chat.md",
+				state: "live",
+				size: 1,
+				changedAt: 1,
+				firstSeenAt: 1,
+				role: "result",
+				rounds: [{ sessionId: "s2", startedAt: 1_600 }],
+			},
+			{
+				path: ".thinkrail/context/gone.md",
+				state: "deleted",
+				size: 1,
+				changedAt: 1,
+				firstSeenAt: 1,
+				role: "result",
+				rounds: [{ sessionId: "s1", startedAt: 1_600 }],
+			},
+		],
+	};
+	const turns: ChatTurn[] = [
+		user("u1", 1_000),
+		assistantWithPaths("a1", [], 5_000),
+		user("u2", 10_000),
+		assistantWithPaths("a2", [], 12_000),
+		user("u3", 20_000),
+		assistantWithPaths("a3", [], 22_000),
+	];
+	const published = sessionRoundArtifacts(snapshot, "s1", "published");
+	expect(turnDivider(turns, 1, undefined, [], undefined, published)?.artifacts).toEqual([
+		{ path: ".thinkrail/context/mockups/a.html", label: "mockups/a.html" },
+	]);
+	expect(turnDivider(turns, 3, undefined, [], undefined, published)?.artifacts).toEqual([]);
+	expect(turnDivider(turns, 5, undefined, [], undefined, published)?.artifacts).toHaveLength(1);
+	const results = sessionRoundArtifacts(snapshot, "s1", "results");
+	expect(
+		turnDivider(turns, 1, undefined, [], undefined, results)?.artifacts.map((a) => a.label),
+	).toEqual(["mockups/a.html", "mockups/b.html"]);
+	const everything = sessionRoundArtifacts(snapshot, "s1", "all");
+	expect(
+		turnDivider(turns, 1, undefined, [], undefined, everything)?.artifacts.map((a) => a.label),
+	).toEqual(["mockups/_scratch/a.png", "mockups/a.html", "mockups/b.html"]);
+	expect(sessionRoundArtifacts(undefined, "s1", "results")).toEqual([]);
 });
 
 describe("stabilizeRows identity", () => {
@@ -1007,5 +1156,92 @@ describe("background results follow how they reached the agent", () => {
 		expect(row.details.output.text.endsWith("FAIL")).toBe(true);
 		expect(row.details.output.text.split("\n").length).toBeLessThanOrEqual(40);
 		expect(row.details.output.truncated).toBe(true);
+	});
+});
+
+const failed = (id: string): ChatTurn =>
+	({ kind: "error", id, text: "boom", failure: "error" }) as ChatTurn;
+
+describe("liveRunStartMs", () => {
+	const start = (
+		turns: ChatTurn[],
+		runStartedAt: number | null = null,
+		idleTurnCount: number | null = null,
+	) => liveRunStartMs(turns, runStartedAt, idleTurnCount);
+
+	test("the round starts at its opener's timestamp (the send time)", () => {
+		expect(start([user("u1", 5_000)], 4_000)).toBe(5_000);
+	});
+
+	test("the latest opener wins, so a follow-up sent mid-run restarts the clock", () => {
+		const turns = [user("u1", 1_000), assistant("a1", [text("working")]), user("u2", 9_000)];
+		expect(start(turns)).toBe(9_000);
+	});
+
+	test("tool calls and phase changes inside the round do not move the start", () => {
+		const turns = [
+			user("u1", 1_000),
+			assistant("a1", [think("hmm")]),
+			assistant("a2", [tc("t1", "read")]),
+			assistant("a3", [text("draft")]),
+		];
+		expect(start(turns)).toBe(1_000);
+	});
+
+	test("an opener without a timestamp shows no start, never an older round's, as its divider does", () => {
+		const turns = [
+			user("u1", 1_000),
+			assistant("a1", [text("first")]),
+			done("s1", 2_000),
+			user("u2", Number.NaN),
+			assistant("a2", [text("second")]),
+		];
+		expect(start(turns, 8_000, 3)).toBeNull();
+		expect(turnDivider([...turns, done("s2", 9_000)], 5)?.elapsedMs).toBeNull();
+	});
+
+	test("the live start is the start the round's divider times from", () => {
+		const turns = [
+			user("u1", 1_000),
+			assistant("a1", [text("first")]),
+			done("s1", 2_000),
+			user("u2", 4_000),
+			assistant("a2", [tc("t1", "read")]),
+		];
+		expect(start(turns, 4_200, 3)).toBe(4_000);
+		expect(turnDivider([...turns, done("s2", 9_000)], 5)?.elapsedMs).toBe(9_000 - 4_000);
+	});
+
+	test("a run with no opener of its own (a TODO nudge, a late question answer) starts when the run did, not at the closed round's prompt", () => {
+		const settled = [user("u1", 1_000), assistant("a1", [text("done")]), done("s1", 2_000)];
+		const nudged = [...settled, assistant("a2", [tc("t1", "todo")])];
+		expect(start(settled, 7_200_000, 3)).toBe(7_200_000);
+		expect(start(nudged, 7_200_000, 3)).toBe(7_200_000);
+		expect(start([], 3_000, 0)).toBe(3_000);
+	});
+
+	test("a hydrated transcript has no success closers, so the idle boundary decides what belongs to the run", () => {
+		const hydrated = [user("u1", 1_000), assistant("a1", [text("old")])];
+		expect(start(hydrated, 7_200_000, 2)).toBe(7_200_000);
+		expect(start([...hydrated, assistant("a2", [tc("t1", "todo")])], 7_200_000, 2)).toBe(7_200_000);
+		expect(start([...hydrated, user("u2", 7_100_000)], 7_100_200, 2)).toBe(7_100_000);
+	});
+
+	test("a chat first read mid-run has no boundary and falls back to a round closer after the opener", () => {
+		const settled = [user("u1", 1_000), assistant("a1", [text("done")]), done("s1", 2_000)];
+		expect(start([...settled, assistant("a2", [text("x")])], 7_200_000, null)).toBe(7_200_000);
+		const afterFailure = [user("u1", 1_000), assistant("a1", [text("x")]), failed("e1")];
+		expect(start(afterFailure, 5_000, null)).toBe(5_000);
+		expect(start([user("u1", 1_000), assistant("a1", [text("x")])], null, null)).toBe(1_000);
+		expect(start(settled, null, null)).toBeNull();
+	});
+
+	test("a request error inside the run is not a round closer", () => {
+		const turns = [
+			user("u1", 1_000),
+			assistant("a1", [text("working")]),
+			{ kind: "error", id: "e1", text: "steer failed" } as ChatTurn,
+		];
+		expect(start(turns, 1_300, null)).toBe(1_000);
 	});
 });

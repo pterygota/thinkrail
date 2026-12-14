@@ -11,14 +11,22 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SETTLE_IDLE_DAYS, type SessionStateRecord, type Workspace } from "@thinkrail/contracts";
+import { onBaseBranch } from "../pr";
 import { resetConfigCache, updateConfig } from "../settings";
 import {
 	createWorkspace,
 	listWorkspaceRecords,
 	openExistingWorktree,
 	settleWorkspace,
+	setWorkspaceReview,
+	syncWorkspaceBranch,
 } from "../workspaces";
-import { reviewRefreshRows, scheduleLifecyclePass, stampSessionActivity } from "./settledLifecycle";
+import {
+	findWorkspaceReviewOutcome,
+	reviewRefreshRows,
+	scheduleLifecyclePass,
+	stampSessionActivity,
+} from "./settledLifecycle";
 
 let dataDir: string;
 let repo: string;
@@ -72,10 +80,17 @@ afterEach(() => {
 	else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
 });
 
-test("review refresh covers live rows every pass and idle rows on a 30-minute pace, never parked or closed ones", () => {
+test("review refresh covers live and Default feature rows, paces idle rows, and skips parked or closed managed rows", () => {
 	const now = Date.now();
 	const rows = [
-		row({ id: "default", kind: "default", lastActiveAt: now }),
+		row({ id: "default-base", kind: "default", branch: "main", lastActiveAt: now }),
+		row({ id: "default-feature", kind: "default", lastActiveAt: now }),
+		row({ id: "default-idle", kind: "default", lastActiveAt: now - 40 * DAY_MS }),
+		row({
+			id: "default-merged",
+			kind: "default",
+			review: { kind: "pull-request", number: 5, state: "merged", changedAt: now - DAY_MS },
+		}),
 		row({ id: "parked", settledOverride: "settled", lastActiveAt: now }),
 		row({
 			id: "merged",
@@ -98,6 +113,9 @@ test("review refresh covers live rows every pass and idle rows on a 30-minute pa
 	];
 	const never = new Map<string, { branch: string; at: number }>();
 	expect(reviewRefreshRows(rows, now, never).map((r) => r.id)).toEqual([
+		"default-feature",
+		"default-idle",
+		"default-merged",
 		"incomplete-merged",
 		"pinned",
 		"open-stale",
@@ -106,10 +124,21 @@ test("review refresh covers live rows every pass and idle rows on a 30-minute pa
 		"unstamped",
 	]);
 
-	const justRefreshed = new Map([["idle", { branch: "w", at: now - 5 * 60_000 }]]);
-	expect(reviewRefreshRows(rows, now, justRefreshed).map((r) => r.id)).not.toContain("idle");
-	const stale = new Map([["idle", { branch: "w", at: now - 31 * 60_000 }]]);
-	expect(reviewRefreshRows(rows, now, stale).map((r) => r.id)).toContain("idle");
+	const justRefreshed = new Map([
+		["idle", { branch: "w", at: now - 5 * 60_000 }],
+		["default-idle", { branch: "w", at: now - 5 * 60_000 }],
+	]);
+	const paced = reviewRefreshRows(rows, now, justRefreshed).map((r) => r.id);
+	expect(paced).not.toContain("idle");
+	expect(paced).not.toContain("default-idle");
+	expect(paced).toContain("default-feature");
+	const stale = new Map([
+		["idle", { branch: "w", at: now - 31 * 60_000 }],
+		["default-idle", { branch: "w", at: now - 31 * 60_000 }],
+	]);
+	expect(reviewRefreshRows(rows, now, stale).map((r) => r.id)).toEqual(
+		expect.arrayContaining(["idle", "default-idle"]),
+	);
 	const previousBranch = new Map([["idle", { branch: "old", at: now }]]);
 	expect(reviewRefreshRows(rows, now, previousBranch).map((r) => r.id)).toContain("idle");
 
@@ -130,6 +159,43 @@ test("the lifecycle pass backfills an external worktree from its gitfile, not fr
 
 	const after = listWorkspaceRecords("p1").find((r) => r.id === attached.id);
 	expect(after?.lastActiveAt).toBe(gitfileAt);
+});
+
+test("no review lookup runs on the base branch, and the lifecycle pass clears a stored foreign review", async () => {
+	expect(await findWorkspaceReviewOutcome(row({ branch: "main" }), { fresh: true })).toEqual({
+		reliable: true,
+		value: null,
+	});
+	expect(
+		await findWorkspaceReviewOutcome(
+			row({ kind: "default", branch: "main", baseBranch: "origin/main" }),
+			{ fresh: true },
+		),
+	).toEqual({ reliable: true, value: null });
+
+	const ws = await createWorkspace("p1");
+	git(repo, "switch", "-c", "elsewhere");
+	git(ws.worktreePath, "switch", "main");
+	syncWorkspaceBranch(ws.id);
+	setWorkspaceReview(ws.id, { kind: "pull-request", number: 501, state: "open" }, "main");
+
+	await scheduleLifecyclePass("p1");
+
+	const after = listWorkspaceRecords("p1").find((r) => r.id === ws.id);
+	expect(after).toMatchObject({ branch: "main" });
+	expect(after?.review).toBeUndefined();
+});
+
+test("a base on a non-origin remote still counts as the base branch", async () => {
+	git(repo, "remote", "add", "upstream", repo);
+	const base = { worktreePath: repo, branch: "main" };
+	expect(onBaseBranch({ ...base, baseBranch: "upstream/main" })).toBe(true);
+	expect(onBaseBranch({ ...base, baseBranch: "fork/main" })).toBe(false);
+	expect(
+		await findWorkspaceReviewOutcome(row({ ...base, baseBranch: "upstream/main" }), {
+			fresh: true,
+		}),
+	).toEqual({ reliable: true, value: null });
 });
 
 test("a running session stamps its workspace; idle state changes do not", async () => {

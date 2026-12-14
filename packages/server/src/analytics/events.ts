@@ -1,4 +1,5 @@
 import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
+import type { RepeatHintAction } from "@thinkrail/contracts";
 import type { AcquisitionRecord, AttributionTouch } from "../persistence";
 
 export type BuildKind = "source" | "binary" | "desktop";
@@ -64,7 +65,7 @@ export type AnalyticsRunOutcome =
 
 export interface AnalyticsRunProperties {
 	origin: "user" | "internal" | "mixed" | "unknown";
-	workspace_kind: "default" | "managed" | "external";
+	workspace_kind: "default" | "managed" | "external" | "chat";
 	provider: string;
 	model: string;
 }
@@ -126,6 +127,7 @@ export type AdditionalAnalyticsEvent =
 	  }
 	| { name: "plan_opened"; params: { surface: PlanOpenSurface } }
 	| { name: "plan_item_added"; params: { surface: PlanAddSurface } }
+	| { name: "repeat_hint"; params: { action: RepeatHintAction } }
 	| {
 			name: "review_comment_added";
 			params: { author: ReviewCommentActor; kind: ReviewCommentKindProp };

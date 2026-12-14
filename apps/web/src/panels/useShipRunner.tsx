@@ -188,13 +188,19 @@ export function useShipRunner(options: ShipRunnerOptions): ShipRunner {
 		if (result.review) noteOpenReview(result.review, result.url);
 		refresh();
 		toastDirty(result.dirtyFiles);
+		const omittedBody = result.omittedBody;
 		if (result.action === "compare" && result.ghProblem) {
 			retry.current = { kind: "pr", submit };
 			setSetup({
 				kind: "gh",
 				problem: result.ghProblem,
 				...(result.compareUrl ? { compareUrl: result.compareUrl } : {}),
+				...(omittedBody === undefined ? {} : { omittedBody }),
 			});
+			return;
+		}
+		if (result.action === "compare" && result.compareUrl && omittedBody !== undefined) {
+			setSetup({ kind: "compare-body", compareUrl: result.compareUrl, omittedBody });
 			return;
 		}
 		lastSubmit.current = null;
@@ -635,7 +641,7 @@ export function useShipRunner(options: ShipRunnerOptions): ShipRunner {
 				}}
 			/>
 			<Dialog open={syncOpen} onOpenChange={setSyncOpen}>
-				<DialogContent data-testid="ship-sync-dialog" className="max-w-[32rem]">
+				<DialogContent data-testid="ship-sync-dialog" className="max-w-[36rem]">
 					<DialogHeader>
 						<DialogTitle>{t("panels.ship.sync.title")}</DialogTitle>
 						<DialogDescription>{t("panels.ship.sync.description", { branch })}</DialogDescription>

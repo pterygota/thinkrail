@@ -1,23 +1,33 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createFauxCore, fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
+import { readToolResponseMessage, TOOL_RESPONSE_CUSTOM_TYPE } from "@thinkrail/contracts";
 import { defaultSessionDirFor, writeFixtureSession } from "../history/testFixtures";
 import {
 	createSession,
 	disposeAllSessions,
+	ensureSessionAttached,
+	getContextBreakdown,
 	getSessionMessages,
+	getSessionState,
+	getSessionStats,
 	listAvailableModels,
+	piBranchSelection,
 	promptSession,
+	respondToTool,
 	setSessionManagerFactory,
 	setSessionModel,
 	toWireModel,
 	usePiRuntime,
 } from "./agentSessionManager";
+import { delegationServiceFor } from "./delegation";
 import { refreshModelListings } from "./modelAvailability";
+import { fixtureProviderExtensionSource } from "./packages/testFixtures";
 import {
 	activatePiRuntimeGeneration,
 	configurePiRuntime,
@@ -82,6 +92,19 @@ async function runtimeWithReplacement(includeOriginal = false): Promise<ModelRun
 		})),
 	});
 	return runtime;
+}
+
+function registerRouter(runtime: ModelRuntime, provider: string, id: string): void {
+	runtime.registerVirtualModel({
+		provider: "router-faux",
+		id: "auto",
+		name: "Auto",
+		route: () => {
+			const model = runtime.getModel(provider, id);
+			if (!model) throw new Error(`${provider}/${id} is not registered`);
+			return { model, thinkingLevel: "off" };
+		},
+	});
 }
 
 let agentDir: string;
@@ -202,7 +225,219 @@ describe("PI runtime generations", () => {
 		await turn;
 	});
 
-	test("a disk reattach uses the current provider and persists its model after a message", async () => {
+	test("a new chat never runs on a model pi picked that the host does not offer", async () => {
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("google-ai-ultra", async () => ({
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3_600_000,
+		}));
+		const runtime = await ModelRuntime.create({
+			credentials,
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		configurePiRuntime(runtime);
+		expect(runtime.getAvailableSnapshot().some((m) => m.provider === "google-ai-ultra")).toBe(true);
+		expect(await listAvailableModels()).toEqual([]);
+
+		const created = await createSession({ workspaceId: "workspace-generation", cwd });
+		expect(created.model).toBeNull();
+		const opened = await getSessionMessages(created.sessionId, "workspace-generation", cwd);
+		expect(opened.summary.model).toBeNull();
+		const stats = getSessionStats(created.sessionId);
+		expect(stats.contextUsage).toBeUndefined();
+		expect(stats.tokens).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
+		expect(stats.cost).toBe(0);
+		const breakdown = getContextBreakdown(created.sessionId);
+		expect(breakdown.model).toBeNull();
+		expect(breakdown.contextWindow).toBeNull();
+		await expect(promptSession(created.sessionId, "hello")).rejects.toThrow(
+			"No model is selected for this chat. Choose a model to continue.",
+		);
+		const hidden = runtime.getModels("google-ai-ultra")[0];
+		if (!hidden) throw new Error("pi lists no Google AI Ultra model");
+		await expect(setSessionModel(created.sessionId, toWireModel(hidden))).rejects.toThrow(
+			"Unknown or unavailable model",
+		);
+		runtime.registerProvider("visible-faux", {
+			api: faux.api,
+			baseUrl: "http://visible.test",
+			apiKey: "faux",
+			streamSimple: faux.streamSimple,
+			models: [{ ...modelDef("visible-model"), api: faux.api }],
+		});
+		const visible = runtime.getModel("visible-faux", "visible-model");
+		if (!visible) throw new Error("registered visible model missing");
+		await setSessionModel(created.sessionId, toWireModel(visible));
+		expect(getSessionStats(created.sessionId).contextUsage?.contextWindow).toBe(
+			visible.contextWindow,
+		);
+		expect(getContextBreakdown(created.sessionId)).toMatchObject({
+			model: { provider: "visible-faux", id: "visible-model", name: "visible-model" },
+			contextWindow: visible.contextWindow,
+		});
+	});
+
+	test("a virtual model routing to a hidden provider is blocked before credential resolution or streaming in parent and delegated sessions", async () => {
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("google-ai-ultra", async () => ({
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3_600_000,
+		}));
+		const runtime = await ModelRuntime.create({
+			credentials,
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		const hidden = runtime.getModels("google-ai-ultra")[0];
+		if (!hidden) throw new Error("pi lists no Google AI Ultra model");
+		runtime.registerVirtualModel({
+			provider: "router-hidden",
+			id: "auto",
+			name: "Auto",
+			route: async () => ({
+				model: hidden,
+				thinkingLevel: "off",
+			}),
+		});
+		configurePiRuntime(runtime);
+
+		expect(runtime.hasConfiguredAuth("google-ai-ultra")).toBe(false);
+		expect(await runtime.checkAuth("google-ai-ultra")).toBeUndefined();
+		expect(await runtime.getAuth("google-ai-ultra")).toBeUndefined();
+		expect(await runtime.getAuth(hidden)).toBeUndefined();
+		const direct = await runtime
+			.streamSimple(hidden, { messages: [{ role: "user", content: "hi", timestamp: 1 }] })
+			.result();
+		expect(direct.stopReason).toBe("error");
+		expect(direct.errorMessage).toContain("google-ai-ultra");
+
+		const router = runtime.getModel("router-hidden", "auto");
+		if (!router) throw new Error("virtual router model missing");
+		const created = await createSession({
+			workspaceId: "workspace-generation",
+			cwd,
+			model: toWireModel(router),
+		});
+		await promptSession(created.sessionId, "route to hidden");
+		const parentMessages = await getSessionMessages(created.sessionId, "workspace-generation", cwd);
+		const parentReply = parentMessages.messages.at(-1);
+		expect(parentReply?.role).toBe("assistant");
+		if (parentReply?.role === "assistant") {
+			expect(parentReply.stopReason).toBe("error");
+			expect(parentReply.provider).toBe("router-hidden");
+			expect(parentReply.errorMessage).toContain("google-ai-ultra");
+		}
+
+		const child = await delegationServiceFor("workspace-generation").createChild({
+			parent: created.sessionId,
+			visibility: "hidden",
+			info: { createdBy: "tool:Agent", roleName: "scout", roleSource: "builtin" },
+			session: {
+				systemPrompt: "Test child.",
+				model: { provider: "router-hidden", id: "auto" },
+			},
+		});
+		try {
+			const outcome = await child.runQueued("route child to hidden");
+			expect(outcome.status).toBe("error");
+			expect(outcome.errorMessage).toContain("google-ai-ultra");
+		} finally {
+			await child.dispose();
+		}
+	});
+
+	test("a restored questionnaire on a chat with an unoffered auto-picked model still persists its answer without starting a turn", async () => {
+		setSessionManagerFactory((sessionCwd) => SessionManager.create(sessionCwd));
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("google-ai-ultra", async () => ({
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3_600_000,
+		}));
+		const runtime = await ModelRuntime.create({
+			credentials,
+			modelsPath: null,
+			allowModelNetwork: false,
+		});
+		configurePiRuntime(runtime);
+
+		const toolCallId = "restored-ask-unoffered";
+		const dir = defaultSessionDirFor(agentDir, cwd);
+		const fixture = writeFixtureSession(dir, {
+			id: "restored-ask-unoffered-session",
+			cwd,
+			messages: [
+				{ role: "user", text: "Pick one.", timestamp: 1 },
+				{
+					role: "assistant",
+					timestamp: 2,
+					stopReason: "toolUse",
+					content: [
+						{
+							type: "toolCall",
+							id: toolCallId,
+							name: "ask_user_question",
+							arguments: {
+								questions: [
+									{
+										question: "Which runtime?",
+										header: "Runtime",
+										options: [
+											{ label: "Bun", description: "fast" },
+											{ label: "Node", description: "compatible" },
+										],
+									},
+								],
+							},
+						},
+					],
+				},
+			],
+		});
+
+		expect(await ensureSessionAttached(fixture.id, "workspace-generation", cwd)).toBe(true);
+		const opened = await getSessionMessages(fixture.id, "workspace-generation", cwd);
+		expect(opened.summary.model).toBeNull();
+		expect(getSessionState(fixture.id).needsInput).toMatchObject({ toolCallId });
+
+		await respondToTool(fixture.id, toolCallId, {
+			cancelled: false,
+			answers: [{ questionIndex: 0, question: "Which runtime?", kind: "option", answer: "Bun" }],
+		});
+		expect(getSessionState(fixture.id).needsInput).toBeNull();
+		const answered = await getSessionMessages(fixture.id, "workspace-generation", cwd);
+		const responseMessage = answered.messages.find(
+			(message) => readToolResponseMessage(message)?.toolCallId === toolCallId,
+		);
+		expect(responseMessage?.role).toBe("custom");
+		if (responseMessage?.role === "custom") {
+			expect(responseMessage.customType).toBe(TOOL_RESPONSE_CUSTOM_TYPE);
+			expect(responseMessage.content).toContain('"Which runtime?"="Bun"');
+		}
+		expect(answered.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+		await expect(promptSession(fixture.id, "continue")).rejects.toThrow(
+			"No model is selected for this chat. Choose a model to continue.",
+		);
+	});
+
+	test("a chat pi found no model for is not held back by the unoffered-model guard", async () => {
+		configurePiRuntime(await runtimeWithFaux(false));
+		const created = await createSession({ workspaceId: "workspace-generation", cwd });
+		const failure = await promptSession(created.sessionId, "hello").then(
+			() => undefined,
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+		expect(failure).toBeDefined();
+		expect(failure).not.toContain("Choose a model to continue");
+	});
+
+	test("a disk reattach never sends on a model the user did not choose", async () => {
 		setSessionManagerFactory((sessionCwd) => SessionManager.create(sessionCwd));
 		const session = await liveSession();
 		disposeAllSessions();
@@ -214,24 +449,51 @@ describe("PI runtime generations", () => {
 
 		const reopened = await getSessionMessages(session.sessionId, "workspace-generation", cwd);
 		expect(JSON.stringify(reopened.messages)).toContain("BEFORE_GENERATION_SWAP");
-		expect(reopened.summary.model).toMatchObject({
-			provider: "replacement-faux",
-			id: "replacement-model",
-		});
-		replacementFaux.setResponses([fauxAssistantMessage("AFTER_PROVIDER_SWAP")]);
-		await promptSession(session.sessionId, "continue on the new provider");
-		expect(
-			JSON.stringify(
-				(await getSessionMessages(session.sessionId, "workspace-generation", cwd)).messages,
-			),
-		).toContain("AFTER_PROVIDER_SWAP");
+		expect(reopened.summary.model).toBeNull();
+		replacementFaux.setResponses([fauxAssistantMessage("SILENT_FALLBACK")]);
+		const callsBefore = replacementFaux.state.callCount;
+		await expect(promptSession(session.sessionId, "continue")).rejects.toThrow(
+			"The chat's saved model generation-faux/generation-model is unavailable",
+		);
+		expect(replacementFaux.state.callCount).toBe(callsBefore);
+	});
+
+	test("choosing a model for a chat whose saved model is unavailable records the switch", async () => {
+		setSessionManagerFactory((sessionCwd) => SessionManager.create(sessionCwd));
+		const session = await liveSession();
 		disposeAllSessions();
-		expect(
-			(await reopenAfterTeardown(session.sessionId, "workspace-generation", cwd)).summary.model,
-		).toMatchObject({
+		configurePiRuntime(await runtimeWithReplacement());
+		await getSessionMessages(session.sessionId, "workspace-generation", cwd);
+
+		const chosen = replacementFaux.getModel("replacement-model");
+		if (!chosen) throw new Error("replacement model is missing");
+		await setSessionModel(session.sessionId, toWireModel(chosen));
+		replacementFaux.setResponses([fauxAssistantMessage("AFTER_EXPLICIT_CHOICE")]);
+		await promptSession(session.sessionId, "continue on the chosen model");
+		const hydrated = await getSessionMessages(session.sessionId, "workspace-generation", cwd);
+		expect(JSON.stringify(hydrated.messages)).toContain("AFTER_EXPLICIT_CHOICE");
+		expect(hydrated.summary.model).toMatchObject({
 			provider: "replacement-faux",
 			id: "replacement-model",
 		});
+		disposeAllSessions();
+		const info = (await SessionManager.list(cwd)).find((item) => item.id === session.sessionId);
+		if (!info) throw new Error("session was not persisted");
+		const reopened = SessionManager.open(info.path);
+		expect(reopened.buildSessionContext().model).toEqual({
+			provider: "replacement-faux",
+			modelId: "replacement-model",
+		});
+		expect(
+			reopened
+				.getBranch()
+				.some(
+					(entry) =>
+						entry.type === "model_change" &&
+						entry.provider === "replacement-faux" &&
+						entry.modelId === "replacement-model",
+				),
+		).toBe(true);
 	});
 
 	test("opening a chat without sending preserves its model when the original provider returns", async () => {
@@ -240,7 +502,7 @@ describe("PI runtime generations", () => {
 		disposeAllSessions();
 		configurePiRuntime(await runtimeWithReplacement());
 		const reopened = await getSessionMessages(session.sessionId, "workspace-generation", cwd);
-		expect(reopened.summary.model?.provider).toBe("replacement-faux");
+		expect(reopened.summary.model).toBeNull();
 		disposeAllSessions();
 		configurePiRuntime(await runtimeWithReplacement(true));
 		expect(
@@ -251,7 +513,83 @@ describe("PI runtime generations", () => {
 		});
 	});
 
-	test("a disk reattach replaces a persisted model the account no longer serves", async () => {
+	test("a disk reattach keeps a registered virtual selection whose last routed model is gone", async () => {
+		setSessionManagerFactory((sessionCwd) => SessionManager.create(sessionCwd));
+		const original = await runtimeWithFaux();
+		registerRouter(original, "generation-faux", "generation-model");
+		configurePiRuntime(original);
+		const router = original.getModel("router-faux", "auto");
+		if (!router) throw new Error("router is missing");
+		faux.setResponses([fauxAssistantMessage("ROUTED_BEFORE_SWAP")]);
+		const session = await createSession({
+			cwd,
+			workspaceId: "workspace-generation",
+			model: toWireModel(router),
+		});
+		await promptSession(session.sessionId, "route this turn");
+		disposeAllSessions();
+		const replacement = await runtimeWithReplacement();
+		registerRouter(replacement, "replacement-faux", "replacement-model");
+		configurePiRuntime(replacement);
+
+		const reopened = await getSessionMessages(session.sessionId, "workspace-generation", cwd);
+		expect(reopened.summary.model).toMatchObject({ provider: "router-faux", id: "auto" });
+		replacementFaux.setResponses([fauxAssistantMessage("ROUTED_AFTER_SWAP")]);
+		await promptSession(session.sessionId, "continue through the router");
+		expect(
+			JSON.stringify(
+				(await getSessionMessages(session.sessionId, "workspace-generation", cwd)).messages,
+			),
+		).toContain("ROUTED_AFTER_SWAP");
+	});
+
+	test("the restored selection mirrors pi's virtual-aware branch selection", async () => {
+		const piDist = dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")));
+		const pi = (await import(join(piDist, "core", "virtual-models.js"))) as {
+			getBranchSelection: typeof piBranchSelection;
+		};
+		const runtime = await runtimeWithFaux();
+		registerRouter(runtime, "generation-faux", "generation-model");
+		const getModel = (provider: string, id: string) => runtime.getModel(provider, id);
+		type Step = (manager: SessionManager) => void;
+		const change =
+			(provider: string, modelId: string): Step =>
+			(manager) => {
+				manager.appendModelChange(provider, modelId);
+			};
+		const reply =
+			(provider: string, model: string, api: string = faux.api): Step =>
+			(manager) => {
+				manager.appendMessage({ ...fauxAssistantMessage("reply"), provider, model, api });
+			};
+		const routed = reply("generation-faux", "generation-model");
+		const cases: [Step[], { provider: string; modelId: string } | undefined][] = [
+			[[], undefined],
+			[[change("router-faux", "auto"), routed], { provider: "router-faux", modelId: "auto" }],
+			[
+				[change("router-faux", "gone"), routed],
+				{ provider: "generation-faux", modelId: "generation-model" },
+			],
+			[
+				[change("generation-faux", "generation-model"), reply("other-faux", "other-model")],
+				{ provider: "other-faux", modelId: "other-model" },
+			],
+			[[routed, change("router-faux", "gone")], { provider: "router-faux", modelId: "gone" }],
+			[
+				[change("router-faux", "auto"), routed, reply("router-faux", "auto", "pi-virtual")],
+				{ provider: "router-faux", modelId: "auto" },
+			],
+		];
+		for (const [steps, expected] of cases) {
+			const manager = SessionManager.inMemory(cwd);
+			for (const step of steps) step(manager);
+			const branch = manager.getBranch();
+			expect(piBranchSelection(branch, getModel)).toEqual(expected);
+			expect(pi.getBranchSelection(branch, getModel)).toEqual(expected);
+		}
+	});
+
+	test("a disk reattach does not swap a persisted model the account no longer serves", async () => {
 		const listed = createFauxCore({
 			provider: "listed-faux",
 			api: "openai-responses",
@@ -288,7 +626,10 @@ describe("PI runtime generations", () => {
 			expect(await refreshModelListings(runtime, new Set(["listed-faux"]))).toBe(true);
 
 			const reopened = await reopenAfterTeardown(session.sessionId, "workspace-generation", cwd);
-			expect(reopened.summary.model).toMatchObject({ provider: "listed-faux", id: "kept-model" });
+			expect(reopened.summary.model).toBeNull();
+			await expect(promptSession(session.sessionId, "continue")).rejects.toThrow(
+				"The chat's saved model listed-faux/dropped-model is unavailable",
+			);
 		} finally {
 			proxy.stop(true);
 		}
@@ -383,5 +724,75 @@ describe("PI runtime generations", () => {
 			reason: "candidate-failed",
 		});
 		expect(await usePiRuntime((runtime) => runtime === current)).toBe(true);
+	});
+});
+
+describe("providers registered by user extensions (#1351, #365)", () => {
+	const extensionModel = { provider: "startup-ext", id: "startup-ext-model" };
+
+	async function bootWithUserExtension(): Promise<void> {
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "startup-provider.ts"),
+			fixtureProviderExtensionSource("startup-ext"),
+		);
+		configurePiRuntime(null);
+		const prepared = await preparePiRuntimeGeneration([]);
+		if (prepared.outcome !== "prepared") throw new Error("boot generation was not prepared");
+		activatePiRuntimeGeneration(prepared.generation);
+	}
+
+	test("their models are listed right after boot, before any chat", async () => {
+		await bootWithUserExtension();
+		expect(await listAvailableModels()).toContainEqual(expect.objectContaining(extensionModel));
+	});
+
+	test("a new chat on a fresh runtime starts on an extension model", async () => {
+		await bootWithUserExtension();
+		const model = await usePiRuntime((runtime) =>
+			runtime.getModel(extensionModel.provider, extensionModel.id),
+		);
+		if (!model) throw new Error("extension model is not in the boot catalog");
+		const session = await createSession({
+			cwd,
+			workspaceId: "workspace-extension",
+			model: toWireModel(model),
+		});
+		expect(session.model).toMatchObject(extensionModel);
+	});
+
+	test("a restored chat on an extension model opens with that model", async () => {
+		const sessionId = `sess-${crypto.randomUUID()}`;
+		const dir = defaultSessionDirFor(agentDir, cwd);
+		mkdirSync(dir, { recursive: true });
+		const at = new Date(1_700_000_000_000).toISOString();
+		writeFileSync(
+			join(dir, `1700000000000_${sessionId}.jsonl`),
+			`${[
+				{ type: "session", version: 3, id: sessionId, timestamp: at, cwd },
+				{
+					type: "model_change",
+					id: "model",
+					parentId: null,
+					timestamp: at,
+					provider: extensionModel.provider,
+					modelId: extensionModel.id,
+				},
+				{
+					type: "message",
+					id: "user",
+					parentId: "model",
+					timestamp: at,
+					message: { role: "user", content: "extension transcript", timestamp: 1_700_000_000_000 },
+				},
+			]
+				.map((line) => JSON.stringify(line))
+				.join("\n")}\n`,
+		);
+		await bootWithUserExtension();
+
+		const hydrated = await getSessionMessages(sessionId, "workspace-extension", cwd);
+		expect(JSON.stringify(hydrated.messages)).toContain("extension transcript");
+		expect(hydrated.summary.model).toMatchObject(extensionModel);
 	});
 });

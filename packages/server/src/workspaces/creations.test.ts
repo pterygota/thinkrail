@@ -7,11 +7,12 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import type { WorkspaceCreation, WorkspaceCreationRemoved } from "@thinkrail/contracts";
+import type { WireModel, WorkspaceCreation, WorkspaceCreationRemoved } from "@thinkrail/contracts";
 import {
 	createProject,
 	initProject,
@@ -28,6 +29,7 @@ import {
 	awaitWorkspaceCreation,
 	checkoutFailureText,
 	createWorkspace,
+	createWorkspaceWithChat,
 	dismissWorkspaceCreation,
 	interruptWorkspaceCreations,
 	listWorkspaceCreations,
@@ -37,12 +39,14 @@ import {
 	setWorkspaceCreationHandoff,
 	startWorkspaceCreation,
 	stopWorkspaceCreations,
+	WorkspaceCreationStopped,
 } from "./creations";
 import {
 	listExistingWorktrees,
 	listWorkspaceRecords,
 	openExistingWorktree,
 	renameWorkspace,
+	setWorktreeDirectoryResolver,
 } from "./workspaces";
 
 const posix = test.skipIf(process.platform === "win32");
@@ -116,10 +120,92 @@ afterEach(async () => {
 	await stopWorkspaceCreations();
 	setWorkspaceCreationPublisher(null);
 	setWorkspaceCreationHandoff(null);
+	setWorktreeDirectoryResolver(null);
 	setCheckoutStallForTests(undefined);
 	rmSync(dataDir, { recursive: true, force: true });
 	if (savedDataDir === undefined) delete process.env.THINKRAIL_DATA_DIR;
 	else process.env.THINKRAIL_DATA_DIR = savedDataDir;
+});
+
+function creationRecordsOnDisk(): { id: string; worktreePath: string; managedRoot: string }[] {
+	return JSON.parse(readFileSync(join(dataDir, "workspace-creations.json"), "utf8"));
+}
+
+test("a worktree directory in the reserved Chats root is refused before any record exists", async () => {
+	const chats = join(dataDir, "chats");
+	mkdirSync(chats, { recursive: true });
+	for (const root of [chats, join(chats, "worktrees")]) {
+		setWorktreeDirectoryResolver(() => root);
+		await expect(createWorkspace("p1")).rejects.toMatchObject({
+			code: "CHATS_CONTAINER",
+			message: expect.stringContaining("cannot be used for a managed workspace"),
+		});
+	}
+	expect(listWorkspaceCreations()).toEqual([]);
+	expect(existsSync(join(chats, "repo"))).toBe(false);
+});
+
+posix("a worktree directory inside an in-flight creation is refused", async () => {
+	hook("sleep 1");
+	const first = startWorkspaceCreation("p1");
+	setWorktreeDirectoryResolver(() => join(dataDir, "worktrees", "repo", "workspace-1"));
+	expect(() => startWorkspaceCreation("p1")).toThrow("already open in ThinkRail");
+	expect(listWorkspaceCreations().map((creation) => creation.id)).toEqual([first.id]);
+	await awaitWorkspaceCreation(first.id);
+});
+
+posix(
+	"a creation keeps the worktree directory it was planned with and cleans up only there",
+	async () => {
+		hook("exit 1");
+		const planned = join(dataDir, "planned");
+		const later = join(dataDir, "later");
+		setWorktreeDirectoryResolver(() => planned);
+		const creation = startWorkspaceCreation("p1");
+		setWorktreeDirectoryResolver(() => later);
+		expect(creationRecordsOnDisk()[0]).toMatchObject({
+			worktreePath: join(planned, "repo", "workspace-1"),
+			managedRoot: planned,
+		});
+
+		await expect(awaitWorkspaceCreation(creation.id)).rejects.toThrow("post-checkout hook failed");
+		expect(listWorkspaceCreations()[0]?.failure).toMatchObject({ cleanedUp: true });
+		expect(existsSync(join(planned, "repo", "workspace-1"))).toBe(false);
+		expect(existsSync(later)).toBe(false);
+		expect(registered()).toEqual([realpathSync.native(repo)]);
+	},
+);
+
+posix.each([
+	["under the default root but outside its pinned one", ["worktrees", "repo", "workspace-1"]],
+	["deeper than <root>/<slug>/<branch>", ["planned", "repo", "workspace-1", "x"]],
+	["at the slug folder", ["planned", "repo"]],
+] as const)("a leftover folder %s is never deleted by cleanup", async (_label, segments) => {
+	const root = join(dataDir, "planned");
+	const path = join(dataDir, ...segments);
+	mkdirSync(path, { recursive: true });
+	writeFileSync(join(path, "precious.txt"), "keep\n");
+	writeFileSync(
+		join(dataDir, "workspace-creations.json"),
+		JSON.stringify([
+			{
+				id: "c1",
+				projectId: "p1",
+				name: "workspace-1",
+				branch: "workspace-1",
+				worktreePath: path,
+				managedRoot: root,
+				baseBranch: "main",
+				baseOid: gitOut(repo, "rev-parse", "HEAD"),
+				state: "interrupted",
+				phase: "checking-out",
+				startedAt: 1,
+			},
+		]),
+	);
+	await dismissWorkspaceCreation("c1");
+	expect(readFileSync(join(path, "precious.txt"), "utf8")).toBe("keep\n");
+	expect(listWorkspaceCreations()).toEqual([]);
 });
 
 posix("a slow checkout never blocks the host's event loop (#874)", async () => {
@@ -499,6 +585,7 @@ posix(
 					phase: "checking-out",
 					startedAt: 1,
 					kickoff: { text: "still here" },
+					origin: "agent",
 				},
 			]),
 		);
@@ -506,14 +593,105 @@ posix(
 		expect(listWorkspaceCreations()[0]?.state).toBe("running");
 
 		const handed: unknown[] = [];
-		setWorkspaceCreationHandoff(async (ws, kickoff) => {
-			handed.push({ id: ws.id, kickoff });
+		setWorkspaceCreationHandoff(async (ws, kickoff, origin) => {
+			handed.push({ id: ws.id, kickoff, origin });
 			return { sessionId: "s-replayed" };
 		});
 		await replayPendingHandoffs();
-		expect(handed).toEqual([{ id: workspace.id, kickoff: { text: "still here" } }]);
+		expect(handed).toEqual([
+			{ id: workspace.id, kickoff: { text: "still here" }, origin: "agent" },
+		]);
 		expect(listWorkspaceCreations()).toEqual([]);
 		expect(removed().at(-1)).toMatchObject({ id: workspace.id, sessionId: "s-replayed" });
+	},
+);
+
+posix(
+	"an agent's creation keeps its origin on the record for the handoff and returns the chat's model off the wire",
+	async () => {
+		const model = { provider: "faux", id: "m" } as WireModel;
+		const seen: unknown[] = [];
+		setWorkspaceCreationHandoff(async (_workspace, kickoff, origin) => {
+			const [record] = JSON.parse(
+				readFileSync(join(dataDir, "workspace-creations.json"), "utf8"),
+			) as { origin?: string }[];
+			seen.push({ kickoff, origin, persisted: record?.origin });
+			return { sessionId: "s-1", model, thinkingLevel: "high" };
+		});
+		const kickoff = { text: "Fix the flaky test" };
+		const handed = await createWorkspaceWithChat("p1", { kickoff, origin: "agent" });
+		expect(seen).toEqual([{ kickoff, origin: "agent", persisted: "agent" }]);
+		expect(handed).toMatchObject({ sessionId: "s-1", model, thinkingLevel: "high" });
+		expect(removed()).toEqual([
+			{ id: handed.workspace.id, projectId: "p1", workspace: handed.workspace, sessionId: "s-1" },
+		]);
+		expect(listWorkspaceCreations()).toEqual([]);
+	},
+);
+
+posix(
+	"a stopped creation cuts no worktree and leaves no record; a Stop once the chat starts keeps both",
+	async () => {
+		const stopped = new AbortController();
+		stopped.abort();
+		await expect(createWorkspaceWithChat("p1", {}, stopped.signal)).rejects.toBeInstanceOf(
+			WorkspaceCreationStopped,
+		);
+		expect(listWorkspaceCreations()).toEqual([]);
+
+		hook("sleep 5");
+		const stop = new AbortController();
+		const running = createWorkspaceWithChat("p1", { kickoff: { text: "x" } }, stop.signal);
+		await until(() => listWorkspaceCreations()[0]?.phase === "checking-out");
+		stop.abort();
+		await expect(running).rejects.toThrow("The workspace creation was stopped");
+		expect(registered()).toEqual([resolve(repo)]);
+		expect(gitOut(repo, "branch", "--list", "workspace-*")).toBe("");
+		expect(existsSync(join(dataDir, "worktrees", "repo", "workspace-1"))).toBe(false);
+		expect(listWorkspaceCreations()).toEqual([]);
+		expect(removed().at(-1)).toEqual({ id: expect.any(String), projectId: "p1" });
+
+		hook("true");
+		const late = new AbortController();
+		setWorkspaceCreationHandoff(async () => {
+			late.abort();
+			return { sessionId: "s-kept", thinkingLevel: "medium" };
+		});
+		const kept = await createWorkspaceWithChat("p1", { kickoff: { text: "y" } }, late.signal);
+		expect(kept.sessionId).toBe("s-kept");
+		expect(registered()).toContain(resolve(kept.workspace.worktreePath));
+	},
+);
+
+posix(
+	"a stopped creation whose cleanup cannot finish stays as an interrupted row to retry or dismiss",
+	async () => {
+		const path = join(dataDir, "worktrees", "repo", "workspace-1");
+		hook("mkdir -p locked && touch locked/f && chmod 555 locked && sleep 5");
+		const stop = new AbortController();
+		try {
+			const running = createWorkspaceWithChat("p1", { kickoff: { text: "x" } }, stop.signal);
+			await until(
+				() =>
+					existsSync(join(path, "locked", "f")) &&
+					(statSync(join(path, "locked")).mode & 0o200) === 0,
+			);
+			stop.abort();
+			await expect(running).rejects.toThrow(
+				"Stopped, but the partial workspace could not be removed",
+			);
+			const [record] = listWorkspaceCreations();
+			expect(record?.state).toBe("interrupted");
+			expect(changed().at(-1)).toMatchObject({ id: record?.id, state: "interrupted" });
+			expect(existsSync(path)).toBe(true);
+
+			chmodSync(join(path, "locked"), 0o755);
+			await dismissWorkspaceCreation(record?.id ?? "");
+			expect(existsSync(path)).toBe(false);
+			expect(listWorkspaceCreations()).toEqual([]);
+		} finally {
+			if (existsSync(join(path, "locked"))) chmodSync(join(path, "locked"), 0o755);
+		}
 	},
 );
 
@@ -568,8 +746,10 @@ posix("every project door refuses a creation's folder, including a ~ path", asyn
 		const creation = startWorkspaceCreation("p1");
 		await until(() => listWorkspaceCreations()[0]?.phase === "checking-out");
 		expect(() => openProject("~/worktrees/repo/workspace-1")).toThrow("still creating");
-		expect(() => initProject("~/worktrees/repo/workspace-1")).toThrow("still creating");
-		expect(() => createProject("~/worktrees/repo/workspace-1", "nested")).toThrow("still creating");
+		await expect(initProject("~/worktrees/repo/workspace-1")).rejects.toThrow("still creating");
+		await expect(createProject("~/worktrees/repo/workspace-1", "nested")).rejects.toThrow(
+			"still creating",
+		);
 		expect(() =>
 			inspectCloneDestination(join(dataDir, "worktrees", "repo", "workspace-1"), "c"),
 		).toThrow("still creating");

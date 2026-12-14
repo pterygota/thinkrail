@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
+import { CodedError } from "@thinkrail/shared/codedError";
 import { EXTERNAL_FRAME } from "./errors";
 import {
 	initializeAnalyticsWithSinkFactoryForTests,
@@ -115,7 +116,8 @@ test("a reported error reaches PostHog as a classifier with no personal data in 
 	}
 	const list = entry.properties.$exception_list as Array<Record<string, unknown>>;
 	expect(list.map((exception) => exception.value)).toEqual(["request project.open", ""]);
-	const frames = (list[0]?.stacktrace as { frames: Array<Record<string, unknown>> }).frames;
+	const frames = (list[0] as { stacktrace: { frames: Array<Record<string, unknown>> } }).stacktrace
+		.frames;
 	expect(
 		frames.some((frame) => frame.filename === "packages/server/src/analytics/errorReports.test.ts"),
 	).toBe(true);
@@ -131,6 +133,31 @@ test("a reported error reaches PostHog as a classifier with no personal data in 
 		build: "binary",
 		$process_person_profile: false,
 	});
+});
+
+test("a coded error reports its code but never its reason or display parameters", async () => {
+	const sent: BatchEntry[] = [];
+	boot(sent);
+	const path = join(homedir(), "acme", "secret-plan");
+	reportError(
+		new CodedError("NOT_GIT", `Not a git repository: ${path}`, {
+			reason: "not-repository",
+			params: { path },
+		}),
+		{ source: "request", handled: true, requestMethod: "project.open" },
+	);
+	await shutdownAnalytics();
+	const [entry, ...rest] = exceptions(sent);
+	expect(rest).toEqual([]);
+	if (!entry) throw new Error("no $exception was sent");
+	expect(Object.keys(entry.properties).sort()).toEqual([...WIRE_KEYS, "code"].sort());
+	expect(entry.properties.code).toBe("NOT_GIT");
+	const wire = JSON.stringify(entry);
+	for (const forbidden of [homedir(), "secret-plan", "not-repository", "detail", "params"]) {
+		expect(wire).not.toContain(forbidden);
+	}
+	const list = entry.properties.$exception_list as Array<Record<string, unknown>>;
+	expect(list.map((exception) => exception.value)).toEqual(["request project.open NOT_GIT"]);
 });
 
 test("third-party diagnostics in a message never leave the host", async () => {
@@ -178,30 +205,29 @@ test("message lines shaped like stack frames never become frames, causes and bin
 	expect(wire).toContain("packages/server/src/analytics/errorReports.test.ts");
 });
 
-test.each([
-	{ additionalEnabled: false },
-	{ mute: true },
-	{ env: { THINKRAIL_NO_ANALYTICS: "1" } },
-])("error reports ignore the additional-data preference and per-run suppression %j", async (options) => {
-	const sent: BatchEntry[] = [];
-	boot(sent, options);
-	reportError(new Error("boom"), { source: "host_logged", handled: true, scope: "agent" });
-	await shutdownAnalytics();
-	expect(exceptions(sent)).toHaveLength(1);
-	expect(exceptions(sent)[0]?.properties.scope).toBe("agent");
-});
+test.each([{ additionalEnabled: false }, { mute: true }, { env: { THINKRAIL_NO_ANALYTICS: "1" } }])(
+	"error reports ignore the additional-data preference and per-run suppression %j",
+	async (options) => {
+		const sent: BatchEntry[] = [];
+		boot(sent, options);
+		reportError(new Error("boom"), { source: "host_logged", handled: true, scope: "agent" });
+		await shutdownAnalytics();
+		expect(exceptions(sent)).toHaveLength(1);
+		expect(exceptions(sent)[0]?.properties.scope).toBe("agent");
+	},
+);
 
-test.each([
-	{ CI: "1" },
-	{ NODE_ENV: "test" },
-])("automated environment %j reports no errors", async (env) => {
-	const sent: BatchEntry[] = [];
-	boot(sent, { env });
-	reportError(new Error("boom"), { source: "request", handled: true });
-	await reportFatalError(new Error("fatal"));
-	await shutdownAnalytics();
-	expect(sent).toEqual([]);
-});
+test.each([{ CI: "1" }, { NODE_ENV: "test" }])(
+	"automated environment %j reports no errors",
+	async (env) => {
+		const sent: BatchEntry[] = [];
+		boot(sent, { env });
+		reportError(new Error("boom"), { source: "request", handled: true });
+		await reportFatalError(new Error("fatal"));
+		await shutdownAnalytics();
+		expect(sent).toEqual([]);
+	},
+);
 
 function raise(message: string): Error {
 	return new Error(message);
@@ -260,7 +286,7 @@ test("a fatal report is sent immediately as level fatal, tagged with its crash k
 		code: "ENOENT",
 		$exception_level: "fatal",
 	});
-	const [root] = entry?.properties.$exception_list as Array<Record<string, unknown>>;
+	const [root] = (entry as BatchEntry).properties.$exception_list as Array<Record<string, unknown>>;
 	expect(root?.value).toBe("host_crash unhandledRejection ENOENT");
 	expect(root?.mechanism).toMatchObject({ handled: false, type: "onunhandledrejection" });
 });
@@ -300,7 +326,8 @@ test("client errors keep WebKit stacks parseable and their frames web-relative",
 	const list = render?.properties.$exception_list as Array<Record<string, unknown>>;
 	expect(list[0]?.type).toBe("TypeError");
 	expect(list[0]?.value).toBe("ui render:plan_rail");
-	const frames = (list[0]?.stacktrace as { frames: Array<Record<string, unknown>> }).frames;
+	const frames = (list[0] as { stacktrace: { frames: Array<Record<string, unknown>> } }).stacktrace
+		.frames;
 	expect(frames).toContainEqual({
 		platform: "web:javascript",
 		filename: "web/assets/index-abc.js",
@@ -310,6 +337,38 @@ test("client errors keep WebKit stacks parseable and their frames web-relative",
 		in_app: true,
 	});
 	expect(JSON.stringify(frames)).not.toContain("evil.example");
+});
+
+test("nothing of an installed extension reaches PostHog, from its web half or its server half", async () => {
+	const sent: BatchEntry[] = [];
+	const inside = join(import.meta.dir, "fixture-extension");
+	boot(sent, { foreignFrameRoots: () => [inside] });
+	reportClientError({
+		kind: "render",
+		boundary: "tool-renderer",
+		type: "TypeError",
+		stack:
+			"renderSecretWeather@http://localhost:4317/extensions/secret-weather/1.2.0-0123456789ab/dist/web.js:10:5\nrender@http://127.0.0.1:4317/assets/index-abc.js:3:1",
+	});
+	const error = new Error("weather failed");
+	error.stack = `Error: weather failed\n    at fetchSecretWeather (${inside}/server/index.ts:3:4)\n    at ${import.meta.path}:1:1`;
+	reportError(error, { source: "host_crash", handled: false, scope: "unhandledRejection" });
+	await shutdownAnalytics();
+	const wire = JSON.stringify(exceptions(sent));
+	expect(exceptions(sent)).toHaveLength(2);
+	for (const forbidden of [
+		"secret-weather",
+		"1.2.0",
+		"0123456789ab",
+		"renderSecretWeather",
+		"fetchSecretWeather",
+		"fixture-extension",
+		"extensions/",
+	]) {
+		expect(wire).not.toContain(forbidden);
+	}
+	expect(wire).toContain("web/assets/index-abc.js");
+	expect(wire).toContain("packages/server/src/analytics/errorReports.test.ts");
 });
 
 test("chunk ids reach PostHog: registered bundles via the SDK, browser chunks via the report", async () => {

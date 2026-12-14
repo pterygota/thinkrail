@@ -6,8 +6,16 @@ import {
 	type Workspace,
 	WS_CHANNELS,
 } from "@thinkrail/contracts";
-import { createWorkspaceViaDialog, openFixtureProject, worktreeRows } from "./fixtures/app";
+import {
+	closeSettings,
+	createWorkspaceViaDialog,
+	openFixtureProject,
+	openSettingsSection,
+	pressPlatformShortcut,
+	worktreeRows,
+} from "./fixtures/app";
 import { E2E_DATA_DIR } from "./fixtures/paths";
+import { E2eWire } from "./fixtures/wire";
 
 const DAY_MS = 24 * 60 * 60_000;
 const PAST_NOTICE_QUIET_MS = 3_000;
@@ -66,7 +74,7 @@ test("a workspace settles by hand and comes back with Keep active", async ({ pag
 	await page.keyboard.press("Escape");
 
 	// Opening a settled workspace keeps it settled: force-revealed in the shelf, announced in the caption.
-	await settledRow.getByRole("button", { name: first.name, exact: true }).click();
+	await settledRow.getByRole("treeitem", { name: first.name, exact: true }).click();
 	await expect(page.getByTestId("scope-name")).toHaveText(first.name);
 	await expect(page.getByTestId("scope-workspace-settled")).toBeVisible();
 	await expect(settledRow).toHaveAttribute("data-active", "true");
@@ -154,16 +162,150 @@ test("a pre-v78 host keeps the legacy workspace list without shelf affordances",
 	await expect(page.getByTestId("settings-nav-workspaces")).toHaveCount(0);
 });
 
-test("the settle window is a host setting that survives a reload", async ({ page }) => {
+test("the settle window is an expensive choice that survives a reload and resets to 7 days", async ({
+	page,
+}) => {
 	await openFixtureProject(page);
-	await page.getByTestId("open-settings").click();
-	await page.getByTestId("settings-nav-workspaces").click();
-	await expect(page.getByTestId("settle-idle-7")).toHaveAttribute("data-active", "true");
-	await page.getByTestId("settle-idle-14").click();
-	await expect(page.getByTestId("settle-idle-14")).toHaveAttribute("data-active", "true");
+	const dialog = await openSettingsSection(page, "workspaces");
+	const settle = dialog.getByRole("listbox", { name: "Settle idle workspaces after" });
+	const option = (name: string) => settle.getByRole("option", { name });
+	const row = dialog.locator('[data-setting-row="settle-idle"]');
+	await expect(option("7 days")).toHaveAttribute("aria-selected", "true");
+	await expect(row).toContainText("A week idle before it settles.");
+
+	// A click applies at once.
+	await option("14 days").click();
+	await expect(option("14 days")).toHaveAttribute("aria-selected", "true");
+	await expect(row).toContainText("Only long-dormant workspaces leave the list.");
 	await page.reload();
 	await expect(page.getByTestId("connection-status")).toHaveAttribute("data-status", "connected");
-	await page.getByTestId("open-settings").click();
-	await page.getByTestId("settings-nav-workspaces").click();
-	await expect(page.getByTestId("settle-idle-14")).toHaveAttribute("data-active", "true");
+	await openSettingsSection(page, "workspaces");
+	await expect(option("14 days")).toHaveAttribute("aria-selected", "true");
+
+	// Arrows only move a pending option, described in the row, until Enter applies it.
+	await option("14 days").focus();
+	await page.keyboard.press("ArrowRight");
+	await expect(option("Never")).toBeFocused();
+	await expect(option("Never")).toHaveAttribute("data-pending", "true");
+	await expect(option("14 days")).toHaveAttribute("aria-selected", "true");
+	await expect(row).toContainText("Press Enter to apply");
+	await expect(row).toContainText(
+		"Only a merged or closed pull request, or Settle by hand, moves a workspace.",
+	);
+	await page.keyboard.press("ArrowLeft");
+	await page.keyboard.press("ArrowLeft");
+	await expect(option("7 days")).toHaveAttribute("data-pending", "true");
+	await expect(option("14 days")).toHaveAttribute("aria-selected", "true");
+	await page.keyboard.press("Enter");
+	await expect(option("7 days")).toHaveAttribute("aria-selected", "true");
+	await expect(row).not.toContainText("Press Enter to apply");
+	await expect(row.getByTestId("settings-reset-settle-idle")).toHaveCount(0);
+
+	// Never is a change too, so Reset puts back 7 days instead of clearing the setting.
+	await option("Never").click();
+	await expect(option("Never")).toHaveAttribute("aria-selected", "true");
+	await row.getByTestId("settings-reset-settle-idle").click();
+	await expect(option("7 days")).toHaveAttribute("aria-selected", "true");
+	await closeSettings(page);
+});
+
+async function setSettledRemovalDays(baseURL: string | undefined, days: number | null) {
+	const wire = await E2eWire.connect(Number(new URL(baseURL ?? "").port));
+	try {
+		await wire.request("settings.update", { config: { settledRemovalDays: days } });
+	} finally {
+		wire.close();
+	}
+}
+
+test("long-settled workspaces are suggested for removal, reviewed, and only clean ones removed", async ({
+	page,
+	baseURL,
+}) => {
+	await setSettledRemovalDays(baseURL, null);
+	await openFixtureProject(page);
+	const settings = await openSettingsSection(page, "workspaces");
+	const row = settings.locator('[data-setting-row="settled-removal"]');
+	const days = row.getByTestId("settled-removal-input");
+	const reset = row.getByTestId("settings-reset-settled-removal");
+	await expect(row).toContainText("Suggest removing settled workspaces after");
+	await expect(days).toHaveValue("");
+	await expect(days).toHaveAttribute("placeholder", "Never");
+	await expect(reset).toHaveCount(0);
+
+	await days.fill("365");
+	await days.press("Enter");
+	await expect(days).toHaveAttribute("data-setting-clean", "");
+	await expect(days).toHaveValue("365");
+	await expect(row.getByText("days", { exact: true })).toBeVisible();
+	await expect(reset).toBeVisible();
+	await days.fill("");
+	await days.press("Enter");
+	await expect(reset).toHaveCount(0);
+	await expect(days).toHaveValue("");
+	await expect(days).toHaveAttribute("placeholder", "Never");
+	await days.fill("30");
+	await days.press("Enter");
+	await expect(days).toHaveAttribute("data-setting-clean", "");
+	await expect(days).toHaveValue("30");
+	await closeSettings(page);
+
+	const clean = await createWorkspaceViaDialog(page);
+	const dirty = await createWorkspaceViaDialog(page);
+	await createWorkspaceViaDialog(page);
+	writeFileSync(join(dirty.worktreePath, "draft.txt"), "draft\n");
+	ageWorkspace(clean.id, 60);
+	ageWorkspace(dirty.id, 60);
+	await page.reload();
+	await expect(page.getByTestId("connection-status")).toHaveAttribute("data-status", "connected");
+
+	const notice = page.getByTestId("toast").filter({ hasText: "2 workspaces can be removed" });
+	await expect(notice).toBeVisible();
+	await notice.getByTestId("toast-action").click();
+
+	const dialog = page.getByTestId("settled-removal-dialog");
+	const rows = dialog.getByTestId("settled-removal-row");
+	await expect(rows).toHaveCount(2);
+	await expect(rows.filter({ hasText: dirty.name })).toHaveAttribute("data-flag", "dirty");
+	await expect(rows.filter({ hasText: clean.name })).toHaveAttribute("data-flag", "safe");
+	await dialog.getByTestId("confirm-settled-removal").click();
+	await expect(dialog).toBeHidden();
+
+	await expect(
+		page.getByTestId("toast").filter({ hasText: "Removed 1 settled workspace" }),
+	).toBeVisible();
+	const shelf = page.getByTestId("settled-shelf");
+	await expect(shelf).toHaveAttribute("data-count", "1");
+	await expect(page.getByTestId("settled-shelf-review-removal")).toHaveText("Review 1");
+	await expect(worktreeRows(page)).toHaveCount(1);
+
+	const toggle = page.getByTestId("settled-shelf-toggle");
+	await toggle.focus();
+	await page.keyboard.press("Shift+F10");
+	const reviewItem = page.getByTestId("settled-shelf-menu-review-removal");
+	await expect(reviewItem).toHaveText("Review 1 to remove");
+	await reviewItem.press("Enter");
+	await expect(dialog).toBeVisible();
+	await expect(rows).toHaveCount(1);
+	await expect(rows).toHaveAttribute("data-flag", "dirty");
+	await page.keyboard.press("Escape");
+	await expect(dialog).toBeHidden();
+	await expect(toggle).toBeFocused();
+
+	await pressPlatformShortcut(page, "b");
+	await expect(page.getByTestId("left-layout-rail")).toBeVisible();
+	await expect(shelf).toHaveCount(0);
+	await pressPlatformShortcut(page, "k");
+	const palette = page.getByTestId("search-palette");
+	await expect(palette).toBeVisible();
+	await page.getByTestId("search-input").fill("Review settled workspaces to remove");
+	await palette.locator('[data-item-id="command:workspace.reviewSettledRemoval"]').click();
+	await expect(dialog).toBeVisible();
+	await expect(rows).toHaveCount(1);
+	await page.keyboard.press("Escape");
+	await expect(dialog).toBeHidden();
+	await pressPlatformShortcut(page, "b");
+	await expect(shelf).toBeVisible();
+	await expect(dialog).toBeHidden();
+	await setSettledRemovalDays(baseURL, null);
 });

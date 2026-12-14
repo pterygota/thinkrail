@@ -111,10 +111,42 @@ export function litBars(level: ThinkingLevel, levels: readonly ThinkingLevel[]):
 	return Math.max(1, Math.round(((rank + 1) / reasoning.length) * EFFORT_BAR_HEIGHTS.length));
 }
 
+/** How much of the effort ring fills, 0 → 1: none for `off`, otherwise the level's rank among the model's reasoning levels. */
+export function effortShare(level: ThinkingLevel, levels: readonly ThinkingLevel[]): number {
+	const reasoning: readonly ThinkingLevel[] = levels.filter((candidate) => candidate !== "off");
+	const rank = reasoning.indexOf(level);
+	return rank < 0 ? 0 : (rank + 1) / reasoning.length;
+}
+
 export interface ProviderGroup {
 	provider: string;
 	models: WireModel[];
 	auth: string | null;
+}
+
+const VERSION = /(?<![\d.])\d{1,3}(?:\.\d{1,3})*(?![\d.])(?![bB]\b|x\d)/;
+
+function nameVersion(name: string): number[] | null {
+	const match = name.replace(/\([^)]*\)/g, "").match(VERSION);
+	return match ? match[0].split(".").map(Number) : null;
+}
+
+function compareVersions(a: readonly number[], b: readonly number[]): number {
+	for (let index = 0; index < Math.max(a.length, b.length); index++) {
+		const delta = (b[index] ?? 0) - (a[index] ?? 0);
+		if (delta !== 0) return delta;
+	}
+	return 0;
+}
+
+export function newestFirst(models: readonly WireModel[]): WireModel[] {
+	return models
+		.map((model) => ({ model, version: nameVersion(model.name) }))
+		.sort((a, b) => {
+			if (a.version && b.version) return compareVersions(a.version, b.version);
+			return a.version ? -1 : b.version ? 1 : 0;
+		})
+		.map(({ model }) => model);
 }
 
 export function groupByProvider(t: Translator, models: readonly WireModel[]): ProviderGroup[] {
@@ -126,7 +158,7 @@ export function groupByProvider(t: Translator, models: readonly WireModel[]): Pr
 	}
 	return [...groups].map(([provider, list]) => ({
 		provider,
-		models: list,
+		models: newestFirst(list),
 		auth: list.map((model) => describeAuth(t, model)).find((auth) => auth !== null) ?? null,
 	}));
 }

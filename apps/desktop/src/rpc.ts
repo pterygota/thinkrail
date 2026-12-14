@@ -1,11 +1,18 @@
 import type {
+	NativeClipboardContent,
 	NativeCommand,
 	NativeNotificationInput,
+	NativeOpenFileRequest,
 	NativeQuitHint,
 	NativeUpdateState,
 	NativeWindowState,
 } from "@thinkrail/contracts";
-import type { PageZoomAction, PageZoomGesture } from "./pageZoom";
+import type {
+	PageZoomAction,
+	PageZoomGesture,
+	PageZoomRequestSource,
+	PageZoomSource,
+} from "./pageZoom";
 import type { WindowChromeGeometry } from "./windowChrome";
 
 export type DesktopRpc = {
@@ -22,13 +29,13 @@ export type DesktopRpc = {
 			restartToUpdate: { params: undefined; response: undefined };
 			dismissInstallResult: { params: undefined; response: undefined };
 			showNotification: { params: NativeNotificationInput; response: undefined };
+			readClipboard: { params: undefined; response: NativeClipboardContent };
 		};
 		messages: {
 			routeChanged: { hash: string };
 			preferenceWrite: { key: string; value: string };
 			preferenceRemove: { key: string };
-			titleBarDoubleClick: undefined;
-			pageZoomRequested: { action: PageZoomAction };
+			pageZoomRequested: { action: PageZoomAction; source: PageZoomRequestSource };
 			pageZoomGestureRequested: PageZoomGesture;
 			menuLabelsChanged: { labels: Record<string, string> };
 		};
@@ -36,12 +43,14 @@ export type DesktopRpc = {
 	webview: {
 		requests: Record<string, never>;
 		messages: {
+			openFile: NativeOpenFileRequest;
 			updateStateChanged: NativeUpdateState;
 			windowChromeChanged: WindowChromeGeometry;
 			windowStateChanged: NativeWindowState;
 			windowFocusChanged: { focused: boolean };
 			quitHintChanged: { hint: NativeQuitHint };
 			nativeCommand: { command: NativeCommand };
+			pageZoomChanged: { zoom: number; source: PageZoomSource };
 		};
 	};
 };

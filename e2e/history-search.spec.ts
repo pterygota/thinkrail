@@ -4,10 +4,12 @@ import {
 	createWorkspaceViaDialog,
 	defaultWorkspaceRow,
 	enterDefaultWorkspace,
+	keepComposerFull,
 	openFixtureProject,
 	openTerminal,
 	openWorkspaceChat,
 	revealWorkbenchTool,
+	useLinuxKeyboard,
 	visibleTerminal,
 	visibleTerminalScreen,
 } from "./fixtures/app";
@@ -75,8 +77,7 @@ async function openSeededClosedChat(page: Page, messages: SeededMessages) {
 async function settleSubmittedTurn(page: Page): Promise<void> {
 	const abort = page.getByTestId("chat-abort");
 	const settled = page
-		.locator('[data-testid="chat-message"][data-role="system"]')
-		.filter({ hasText: "Done" })
+		.getByTestId("turn-divider-status")
 		.last()
 		.or(page.locator('[data-testid="chat-message"][data-role="error"]').last());
 	await expect(abort.or(settled).first()).toBeVisible({ timeout: 20_000 });
@@ -656,6 +657,7 @@ test("Ctrl+R from an active file tab switches to the chat and opens history sear
 });
 
 test("the Ctrl+R and Ctrl+S chords fire on a non-Latin keyboard layout", async ({ page }) => {
+	await useLinuxKeyboard(page);
 	await openWorkspaceChat(page);
 	seedExternalCwdSessions();
 
@@ -701,6 +703,7 @@ test("the Ctrl+R and Ctrl+S chords fire on a non-Latin keyboard layout", async (
 test("the history button toggles the overlay, outside clicks dismiss it, and picking a scope does not", async ({
 	page,
 }) => {
+	await keepComposerFull(page);
 	await openWorkspaceChat(page);
 	seedExternalCwdSessions();
 

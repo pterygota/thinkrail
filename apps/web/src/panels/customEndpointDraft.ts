@@ -1,5 +1,6 @@
 import type {
 	CustomEndpoint,
+	CustomEndpointApi,
 	CustomEndpointDraft,
 	CustomEndpointModel,
 	CustomEndpointProbe,
@@ -14,6 +15,7 @@ export interface EndpointDraft {
 	id?: string;
 	name: string;
 	baseUrl: string;
+	api: CustomEndpointApi;
 	apiKey: string;
 	hasSavedKey: boolean;
 	removeKey: boolean;
@@ -32,6 +34,7 @@ export function newEndpointDraft(): EndpointDraft {
 	return {
 		name: "",
 		baseUrl: "",
+		api: "openai-completions",
 		apiKey: "",
 		hasSavedKey: false,
 		removeKey: false,
@@ -45,6 +48,7 @@ export function editEndpointDraft(endpoint: CustomEndpoint): EndpointDraft {
 		id: endpoint.id,
 		name: endpoint.name,
 		baseUrl: endpoint.baseUrl,
+		api: endpoint.api ?? "openai-completions",
 		apiKey: "",
 		hasSavedKey: endpoint.hasApiKey,
 		removeKey: false,
@@ -65,6 +69,18 @@ export function applyPreset(
 	};
 }
 
+const RESPONSES_PATH = /\/responses\/?$/;
+
+export function withBaseUrl(
+	draft: EndpointDraft,
+	baseUrl: string,
+	apiSupported = true,
+): EndpointDraft {
+	return apiSupported && RESPONSES_PATH.test(baseUrl.trim())
+		? { ...draft, baseUrl, api: "openai-responses" }
+		: { ...draft, baseUrl };
+}
+
 export function addManualModel(draft: EndpointDraft, rawId: string): EndpointDraft {
 	const id = rawId.trim();
 	if (!id || draft.models.some((model) => model.id === id)) return draft;
@@ -75,6 +91,7 @@ export function addManualModel(draft: EndpointDraft, rawId: string): EndpointDra
 		reasoning: null,
 		vision: null,
 		tools: null,
+		chatTemplateThinking: null,
 		selected: true,
 	};
 	return { ...draft, models: [...draft.models, row] };
@@ -86,22 +103,31 @@ export function mergeProbe(
 ): EndpointDraft {
 	const known = new Map(draft.models.map((model) => [model.id, model]));
 	const firstDetect = draft.models.length === 0;
-	const found: EndpointModelRow[] = probe.models.map((model) => {
-		const previous = known.get(model.id);
-		if (!previous) return { ...model, selected: firstDetect };
+	const reported = new Map(probe.models.map((model) => [model.id, model]));
+	const merged = (model: CustomEndpointModel, previous: EndpointModelRow): EndpointModelRow => {
+		const contextReplaced =
+			previous.contextWindow !== null &&
+			model.contextWindow !== null &&
+			model.contextWindow !== previous.contextWindow;
 		return {
 			...model,
 			contextWindow: model.contextWindow ?? previous.contextWindow,
-			maxTokens:
-				model.contextWindow === null ? (model.maxTokens ?? previous.maxTokens) : model.maxTokens,
+			maxTokens: model.maxTokens ?? (contextReplaced ? null : previous.maxTokens),
 			reasoning: model.reasoning ?? previous.reasoning,
 			vision: model.vision ?? previous.vision,
+			chatTemplateThinking: model.chatTemplateThinking ?? previous.chatTemplateThinking,
 			selected: previous.selected,
 		};
+	};
+	const existing = draft.models.map((row) => {
+		const model = reported.get(row.id);
+		return model ? merged(model, row) : row;
 	});
-	const kept = draft.models.filter((model) => !probe.models.some((found) => found.id === model.id));
+	const added: EndpointModelRow[] = probe.models
+		.filter((model) => !known.has(model.id))
+		.map((model) => ({ ...model, selected: firstDetect }));
 	const baseUrl = draft.baseUrl === draft.savedBaseUrl ? draft.baseUrl : probe.baseUrl;
-	return { ...draft, baseUrl, models: [...found, ...kept] };
+	return { ...draft, baseUrl, models: [...existing, ...added] };
 }
 
 export function probeTarget(draft: EndpointDraft): { apiKey?: string; endpointId?: string } {
@@ -110,12 +136,13 @@ export function probeTarget(draft: EndpointDraft): { apiKey?: string; endpointId
 	return { endpointId: draft.id };
 }
 
-export function draftParams(draft: EndpointDraft): CustomEndpointDraft {
+export function draftParams(draft: EndpointDraft, apiSupported = true): CustomEndpointDraft {
 	const key = draft.removeKey ? "" : draft.apiKey.trim() || (draft.id ? undefined : "");
 	return {
 		...(draft.id ? { id: draft.id } : {}),
 		name: draft.name.trim(),
 		baseUrl: draft.baseUrl.trim(),
+		...(apiSupported ? { api: draft.api } : {}),
 		...(key === undefined ? {} : { apiKey: key }),
 		models: draft.models
 			.filter((model) => model.selected)
@@ -135,8 +162,9 @@ export function addressMoved(draft: EndpointDraft): boolean {
 	return draft.savedBaseUrl !== null && originOf(draft.baseUrl) !== originOf(draft.savedBaseUrl);
 }
 
-export function canSave(draft: EndpointDraft): boolean {
+export function canSave(draft: EndpointDraft, apiSupported = true): boolean {
 	return (
+		(apiSupported || draft.api === "openai-completions") &&
 		!addressMoved(draft) &&
 		draft.name.trim() !== "" &&
 		draft.baseUrl.trim() !== "" &&

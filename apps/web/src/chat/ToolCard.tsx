@@ -6,10 +6,17 @@ import {
 } from "@remixicon/react";
 import { useT } from "@thinkrail/locales/react";
 import { cn } from "@thinkrail/ui/utils";
+import { CONTENT_WIDTH_BREAKOUT } from "./contentWidth";
 import { ToolPromptSlot } from "./ExtUiPrompt";
 import { useFold } from "./foldState";
 import { ToolRendererBody } from "./ToolRendererBody";
-import { getToolSummary, resolveProminence } from "./toolRegistry";
+import {
+	getToolFrame,
+	getToolSummary,
+	getToolWidth,
+	resolveProminence,
+	useToolRegistry,
+} from "./toolRegistry";
 import type { ToolResultState } from "./types";
 
 export function ToolCard({
@@ -44,9 +51,13 @@ export function ToolCard({
 		onOpenFile,
 		streaming,
 	};
-	const summary = getToolSummary(t, toolName, renderProps);
+	const registry = useToolRegistry();
+	const summary = getToolSummary(t, toolName, renderProps, registry);
+	const contentWidth = getToolWidth(toolName, registry) === "content";
+	const row = getToolFrame(toolName, registry) === "row";
 
-	const autoExpand = isError || (resolveProminence(toolName).defaultExpanded && status === "done");
+	const autoExpand =
+		isError || (resolveProminence(toolName, registry).defaultExpanded && status === "done");
 	const [expanded, toggle, toggleRef] = useFold(toolCallId, autoExpand);
 
 	return (
@@ -56,15 +67,26 @@ export function ToolCard({
 			data-tool={toolName}
 			data-status={status}
 			data-expanded={expanded}
-			className="rounded-sm border border-border-default bg-container-elevated-bg"
+			data-frame={row ? "row" : "card"}
+			className={cn(
+				row
+					? "text-text-muted tr-text-metadata"
+					: "rounded-sm border border-border-default bg-container-elevated-bg",
+				contentWidth && CONTENT_WIDTH_BREAKOUT,
+			)}
 		>
 			<button
 				ref={toggleRef}
 				type="button"
 				data-testid="tool-card-toggle"
+				data-chat-item-toggle
 				aria-expanded={expanded}
 				onClick={toggle}
-				className="flex w-full cursor-pointer select-none items-center gap-4 px-8 py-4 text-left tr-text-metadata outline-none focus-visible:ring-2 focus-visible:ring-primary"
+				className={cn(
+					"flex w-full cursor-pointer select-none items-center gap-4 text-left tr-text-metadata focus-visible:focus-ring-inset",
+					row ? "rounded-sm px-4 py-2 hover:bg-control-bg-hovered" : "px-8 py-4",
+					contentWidth && "[contain:inline-size]",
+				)}
 			>
 				{status === "running" ? (
 					<Loader2 className="size-12 shrink-0 animate-spin text-text-muted motion-reduce:animate-none" />
@@ -86,11 +108,16 @@ export function ToolCard({
 				/>
 			</button>
 			{expanded ? (
-				<div className={cn("px-8 pb-4", isError && "text-feedback-error")}>
+				<div
+					className={cn(
+						row ? "mt-2 mb-4 ml-8 border-border-muted border-l pl-12" : "px-8 pb-4",
+						isError && "text-feedback-error",
+					)}
+				>
 					<ToolRendererBody {...renderProps} imageLabel={summary} />
 				</div>
 			) : null}
-			<ToolPromptSlot toolCallId={toolCallId} className="mx-8 mb-8" />
+			<ToolPromptSlot toolCallId={toolCallId} className={row ? "my-4 ml-16" : "mx-8 mb-8"} />
 		</div>
 	);
 }

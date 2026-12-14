@@ -92,7 +92,7 @@ Children:
 
 | Canonical name | Implementation | `data-testid` | Responsibility |
 |---|---|---|---|
-| Add-Project Button / Menu | `panels/AddProjectMenu.tsx` → `AddProjectMenu` (the rail "+") | `add-project-menu` | Open project / Enter host path… / Clone repository… / Recents dropdown |
+| Add-Project Button / Menu | `panels/AddProjectMenu.tsx` → `AddProjectMenu` (the rail "+") | `add-project-menu` | Open project / Enter folder path… / Clone repository… / Recents dropdown |
 | Project Row | inline row in `ProjectTree` | `project-item` | A project (git repo); clicking selects it (project home) |
 | — Project Expander | chevron control | `project-expand` | Expands/collapses the project's workspace list |
 | — Project Name | inline `<button>` | `project-name` | Selects the project (project home) |
@@ -163,7 +163,7 @@ Children:
 |---|---|---|---|
 | Center Group | `CenterGroupView` in `Workbench` | `center-group` | One leaf: tab strip + locally selected body |
 | Group Header | `TabStrip` plus injected group controls in `Workbench` | `center-tab-strip` | Fixed one-row chrome containing the ARIA tablist, scrolling, searchable overflow, and group actions |
-| Tab | `WorkbenchTab` | `editor-tab` / `terminal-tab` | One canonical placement; `data-preview` marks a preview |
+| Tab | `WorkbenchTab` | `editor-tab` / `terminal-tab` | One canonical placement; `data-preview` marks a preview; file and diff tabs offer Copy path / Copy relative path (`tab-copy-path` / `tab-copy-relative-path`) and host file-manager reveal (`file-reveal`), also in the Active tab palette |
 | — Tab Close | inline `X` action | `editor-tab-close` | Close the placement (not the underlying durable resource) |
 | New-Chat Button | injected center action | `new-chat` | Open a fresh chat tab |
 | Chat-History Menu | `shell/WorkspaceChatHistory.tsx` | `chat-history` | Reopen or delete closed/disk-only chats |
@@ -178,7 +178,7 @@ Tab-body components:
 | File Pane | `panels/FilePane.tsx` → `FilePane` | `FileTab` | Registry-dispatched file viewer; richer formats get renderer toggles |
 | — Code File | `resource-renderers/support/MonacoEditor.tsx` / `resource-renderers/renderers/code/PierreFile.tsx` (lazy) | — | Read-only Monaco source on desktop, Pierre source on phones |
 | — Markdown Preview | `resource-renderers/support/MarkdownPreview.tsx` → `MarkdownPreview` (lazy) | — | Rendered markdown (document skin) |
-| Diff Pane | `panels/DiffPane.tsx` → `DiffPane` | `DiffTab` | File diff; Split\|Inline or Source\|Rendered toggle |
+| Diff Pane | `panels/DiffPane.tsx` → `DiffPane` | `DiffTab` | File diff; Wrap lines, Split\|Inline or Source\|Rendered toggle |
 | — Source Diff | `resource-renderers/renderers/code/PierreDiff.tsx` (lazy) | — | Read-only Pierre split/unified source diff with review and hunk actions |
 | — Rendered Diff | `resource-renderers/support/RenderedDiff.tsx` → `RenderedDiff` (lazy) | — | Rich markdown diff (`<ins>`/`<del>`) |
 | Changes Review Pane | `panels/ChangesReviewPane.tsx` → `ChangesReviewPane` | `ChangesTab` | Every changed file of one scope as sections; **Stacked** \| **One file** modes (its own section below) |
@@ -212,8 +212,8 @@ The agent conversation, rendered inside a Chat tab in the Center Tabbed Area.
   - **Session Stats Bar** — `chat/SessionStatsBar.tsx` → `SessionStatsBar` (token/cost stats).
   - **Resources Trigger** — `chat/resources/ResourcesButton.tsx` → `ResourcesButton`
     (`data-testid="resources-trigger"`); the active-resource count — live work plus connected/starting MCP
-    servers (or `—` while the count is not authoritative) — breathing while work runs; toggles the
-    **Resources Inspector**. Beside it, the **MCP Attention Marker** (`ResourcesAttention`,
+    servers (or `—` while the count is not authoritative) — breathing while work runs; reveals the
+    **Resources Tool**. Beside it, the **MCP Attention Marker** (`ResourcesAttention`,
     `resources-mcp-attention`) opens Settings › MCP servers while a server needs sign-in, failed, or awaits
     approval.
   - **Skills Button** — `chat/SkillsButton.tsx` → `SkillsButton` (`data-testid="open-skills"`); opens the
@@ -221,20 +221,22 @@ The agent conversation, rendered inside a Chat tab in the Center Tabbed Area.
 
 ## Resources
 
-The current chat's background commands and subagents, rendered through one row grammar on three
-surfaces owned by `chat/resources/`.
+The current chat's background commands and subagents, rendered through one row grammar by
+`chat/resources/` on the Resources Card, the Resources Tool and resource tabs.
 
 | Canonical name | Implementation | `data-testid` | Responsibility |
 |---|---|---|---|
-| Resources Trigger | `resources/ResourcesButton.tsx` → `ResourcesButton` | `resources-trigger` (`data-active-count`) | Header toggle for the inspector; live count |
-| Resources Dock | `resources/ResourcesDock.tsx` → `ResourcesDock` | `resources-dock` (`resources-dock-toggle`) | Live rows above the Composer; hidden while the inspector is open; collapses past four rows |
-| Resources Inspector | `resources/ResourcesInspector.tsx` → `ResourcesInspector` | `resources-inspector` | Non-modal in-place dialog over the Message List: roster (Active / Finished / MCP servers) + detail of the selected row |
-| MCP Server Row | `resources/mcpRow.tsx` (private) | `resource-mcp` (`data-name`, `data-state`; `resource-mcp-state`, `resource-mcp-disable` / `-enable` / `-reconnect` / `-settings`), next to the section header's Settings link `resources-mcp-settings` | One of the chat's MCP servers in the inspector's third section: state label, tool count, transport, per-chat actions |
-| Resource Row | shared row inside dock and inspector | `resource-command` / `resource-subagent` (`data-resource-id`, `data-status`, `data-state`) | One command or subagent: glyph · name · activity · state · elapsed. In the dock the name and activity are one Inspect button (`resource-inspect`); in the inspector the row wrapper (`data-selected`) holds a listbox option (name · state · elapsed over a truncated activity line; accessible name `name: activity, state`) and its sibling Stop. Stop appears on hover and focus (`resource-stop`) |
-| Command Log View | `resources/CommandLogView.tsx` → `CommandLogView` | `command-log-output` / `command-log-unavailable` | Bounded plain-text output; the inspector's detail body for a command |
-| Subagent Transcript Pane | `chat/SubagentTranscriptDialog.tsx` → `SubagentTranscriptPane` | `subagent-transcript` | Read-only child transcript; the inspector's detail body for a subagent (and the body of the Subagent Transcript Dialog) |
-| Stop-All Action | roster header in the inspector | `resources-stop-all` → `resources-stop-all-confirm` | Stops this chat's active subagents after a confirmation naming the count |
-| Still-Running Chip | `TurnDivider` in `chat/turns.tsx` | `turn-divider-running` | "N still running" on the latest turn divider; opens the inspector |
+| Resources Trigger | `⋯` menu row built by `chat/chatHeaderItems.ts` | `resources-trigger` (`data-active-count`) | Reveals the Resources Tool; live count |
+| Resources Card | `resources/ResourcesCard.tsx` → `ResourcesCard`, placed by `chat/ChatResourcesCard.tsx` | `resources-card` (`data-pinned`, `data-placement` floating / docked); columns `resources-card-column` (`data-kind` command / subagent / mcp, `data-highlighted`); `resources-card-open-all`, `resources-card-pin`, `resources-card-close`, `resources-card-unused`, `resources-card-staleness` | One headerless card of up to three columns — Commands · Subagents · MCP, each headed by its kind icon and shown only while it has live work or (MCP) a server needing attention — opened by every resource Composer Bubble and the Still-Running Chip with their column highlighted; live work only (finished work is in the Resources Tool), one-line rows (click → preview tab, double-click → kept tab), MCP servers that need attention with `+N unused`; floats over the transcript until focus leaves, docks in layout while pinned (Pin, one client-local preference) and work runs; at the message box in oldest first, under the header or at the bottom in newest first (Background work card setting); absent while the Resources Tool shows |
+| Resources Tool | `chat/ResourcesRailPane.tsx` → `ResourcesRailPane` (workbench tool `resources`, rail tile `tool-rail-resources`) | `resources-pane`, `resources-rail-empty` | The active chat's roster beside the chat: a scope line (`resources-scope`), the Resources Roster (`resources/ResourcesRoster.tsx` → `ResourcesRoster`, `resources-roster`: Commands / Subagents with Finished and the fold, then MCP servers) |
+| MCP Server Row | `resources/mcpRow.tsx` (private) | `resource-mcp` (`data-name`, `data-state`; `resource-mcp-state`, `resource-mcp-disable` / `-enable` / `-reconnect` / `-settings`), next to the section header's Settings link `resources-mcp-settings` | One of the chat's MCP servers in the roster's third section (state label, tool count) or the card's MCP column (calls · failed or the attention state, last call); opens its Resource Tab, whose header holds transport and per-chat actions |
+| Resource Row | shared row inside card and roster | `resource-command` / `resource-subagent` (`data-resource-id`, `data-status`, `data-state`) | One subgrid line of its list's grid: state icon · name · activity · elapsed (· exit when nonzero, roster only); the state word only in the accessible name. In the card the 20px row is one button (`resource-inspect`: click → preview tab, double-click → kept tab); in the roster the row wrapper (`data-selected`) holds a listbox option (accessible name `name: activity, state[, elapsed]`; click / Enter → preview tab, double-click → kept tab) and its sibling Stop. Stop appears on hover and focus (`resource-stop`) |
+| Command Log View | `resources/CommandLogView.tsx` → `CommandLogView` | `command-log-output` / `command-log-unavailable` | Bounded plain-text output; the Resource Tab's body for a command |
+| Subagent Transcript Pane | `chat/SubagentTranscriptPane.tsx` → `SubagentTranscriptPane` | `subagent-transcript` | Read-only child transcript; the Resource Tab's body for a subagent |
+| MCP Server Detail | `chat/McpServerDetail.tsx` → `McpServerDetail` | `resource-mcp-body`, `mcp-calls-summary`, `resource-mcp-status`, `resource-mcp-calls`; rows `resource-mcp-call` (`data-tool-call-id`, `data-status`, `data-expanded`; `resource-mcp-call-toggle`, `resource-mcp-call-result`, `mcp-call-show-in-chat`) | The Resource Tab's body for an MCP server: this chat's calls to it — a summary (calls · failed · tools used), pi's last status, newest-first rows (Time · Tool · Arguments · Result) that expand into the transcript's card, and Show in chat, which reveals the call in its chat |
+| Resource Tab | `chat/ResourceTab.tsx` → `ResourceTabBody` (center tab kind `resource`) | `resource-tab` (`data-resource`, `data-preview`) | One command log, subagent transcript or MCP server detail as a center workbench tab under the resource's detail header; opened as a preview by a roster or card row, Open transcript / Open log / Transcript, kept by double-click, and Esc in a preview returns to its chat |
+| Stop-All Action | roster header in the Resources Tool | `resources-stop-all` → `resources-stop-all-confirm` | Stops this chat's active subagents after a confirmation naming the count |
+| Still-Running Chip | `TurnDivider` in `chat/turns.tsx` | `turn-divider-running` | "N still running" on the latest turn divider; opens the Resources Card on the kind with live work |
 
 ## Message List
 
@@ -256,7 +258,7 @@ Row / message renderers (all in `chat/turns.tsx` unless noted):
 |---|---|---|---|---|
 | Turn Dispatcher | `ChatTurnView` | — | — | Dispatches a derived row to its renderer |
 | User Message | `UserTurn` | `chat-message` (`data-role="user"`) | `user` | A user prompt bubble |
-| Assistant Markdown | `chat/Markdown.tsx` → `Markdown` | — | `markdown` | Assistant text (GFM + shiki) |
+| Assistant Markdown | `chat/Markdown.tsx` → `Markdown` | — | `markdown` | Assistant text (GFM + Pierre highlighting) |
 | System Notice | `SystemTurn` | `chat-message` | `system` | Web-local system notice |
 | Error Turn | `ErrorTurn` | `chat-message` | `error` | Persistent tinted failure notice (never folded) |
 | Retry Indicator | `RetryIndicator` | `retry-indicator` | `retry` | Retry countdown (turn / summarization) |
@@ -267,7 +269,7 @@ Row / message renderers (all in `chat/turns.tsx` unless noted):
 | — Artifact Chip | `ArtifactChip` | `turn-divider-specs` / `turn-divider-files` | — | "N specs" / "N files changed" deep-link/disclosure; with a host turn receipt the files chip reads `N files changed · +a −r` |
 | — Artifact List | `ArtifactList` | `<testid>-list` / `-list-item` | — | Expanded per-path list (per-file `+/−` from the receipt) |
 | — Review-Turn Chip | inline in `TurnDivider` | `turn-divider-review` | — | "Review turn": opens the Changes Review Tab at the turn's scope (receipt only) |
-| Stream Indicator | `chat/StreamIndicator.tsx` → `StreamIndicator` | `stream-indicator` | — | Live streaming status: the Working Badge + phase label ("Thinking…", "Running bash…") |
+| Live Activity | `chat/LiveActivity.tsx` → `LiveActivity` | `stream-indicator` (`data-phase`) | — | Live turn status on the Composer (island or footer): the Working Badge + phase label ("Thinking…", "Running bash…") + elapsed |
 
 ## Tool Call
 
@@ -300,18 +302,21 @@ Built-in tool renderers (in `chat/tools/` unless noted):
 - **Position:** Bottom of the Chat View.
 - **Responsibility:** the prompt input + send/steer/followUp/abort, `@`-mentions, `/` slash commands,
   template slot sessions, image paste/drop, `↑` recall, and the history-open affordance.
+- **Composer Island:** the Composer's idle form (`data-collapsed="true"` on `chat-composer`) — a centered
+  pill showing the Live Activity or the round's outcome (`composer-island-status`, `data-kind`).
 
 Children / associated surfaces:
 
 | Canonical name | Implementation | `data-testid` | Responsibility |
 |---|---|---|---|
-| Model Selector | `chat/ModelSelector.tsx` → `ModelSelector` | — | Model picker (+ Refresh catalog) |
-| Thinking Selector | `chat/ThinkingSelector.tsx` → `ThinkingSelector` | — | Thinking/effort level picker |
+| Model-Effort Picker | `chat/ModelEffortPicker.tsx` → `ModelEffortPicker` | `model-selector` (trigger), `model-option`, `thinking-option` | The one model · effort pill (+ Refresh catalog); also mounted by New Workspace and Settings › Models |
 | Slash-Command Menu | `chat/SlashCommandCompletion.tsx` → `SlashCommandMenu` | `slash-templates-empty` (footer) | `/` command + template completion |
 | Send Button | inline (`ArrowUp` / `Square` abort) | — | Send / steer / follow-up / abort |
 | History-Open Button | inline (`History` icon) | `history-open` | Opens the History Overlay |
 | Slot Hint Chip | inline pill | `slot-hint` | Template slot session progress (`slot n/m · ⇥ next · esc done`) |
 | Slot Highlight | inline backdrop span | `slot-highlight` (`data-slot-state`) | Tinted template-slot ranges |
+| Composer Bubble | `chat/IslandBubbles.tsx` → `IslandBubbles` | `island-bubbles` (`data-placement`), `island-bubble-subagents` / `-commands` / `-stack` / `-mcp` / `-queue` / `-finished` | Counted background work and MCP attention beside the island or in the footer; opens the Resources Card on its column or the Queue Card; ✓N reveals the Resources Tool |
+| Queue Card | `chat/QueueCard.tsx` → `QueueCard` | `queue-card`, `queue-item` (`queue-item-edit`, `queue-item-remove`) | Queued steering / follow-up messages with per-row edit and remove |
 
 ## History Overlay
 
@@ -367,6 +372,7 @@ Files tool is its navigator.
 | — Collapse / Expand All | `HeaderIconButton` | `changes-review-collapse-all` / `changes-review-expand-all` | Every section at once (Stacked only) |
 | — Review Guide Toggle | `HeaderIconButton` | `changes-review-guide-toggle` | Show / hide the Review Guide |
 | — Whitespace Toggle | `HeaderIconButton` (¶) | `changes-review-toggle-whitespace` | Hide whitespace changes |
+| — Wrap Lines Toggle | `DiffWrapToggle` | `diff-toggle-wrap` | Wraps long source lines in every code section; client-local, shown only when a section's renderer can wrap |
 | — Diff View Toggle | `ToggleSegment` | `changes-review-toggle-split` / `changes-review-toggle-inline` | Split \| Inline (desktop only) |
 | — Layout Toggle | `ToggleSegment` | `changes-review-layout-stacked` / `changes-review-layout-single` | Stacked \| One file |
 | File Section | `ChangesFileSection` | `changes-section` (`data-path`, `data-status`, `data-collapsed`, `data-viewed`) | One changed file: header + lazily read diff body, dispatched like the Diff Pane |
@@ -417,7 +423,7 @@ joins that last group. This is startup behavior, not a fixed hierarchy.
 |---|---|---|
 | Projects | `tab-projects`, body `left-nav` | `panels/ProjectTree.tsx`; projects and workspaces |
 | Specs | `tab-specs` | `panels/SpecsPanel.tsx`; automatically refreshed read-only spec graph, with error-only `specs-retry` |
-| Files | `tab-files` | `panels/FilesPanel.tsx`; **All | Changed** switch (`files-mode-all` / `files-mode-changed`, app-wide `store.filesMode`, default All) over `panels/FileTree.tsx` (worktree tree; changed files carry a status-coloured name + letter `file-status`, folders containing changes an amber name + dot `file-folder-dot`; git-ignored rows `data-status="ignored"` in the subtle colour; the active file/diff tab's row selected and auto-revealed) plus the **Collapse All Button** `files-collapse-all` or `panels/ChangesPanel.tsx` (below) |
+| Files | `tab-files` | `panels/FilesPanel.tsx`; **All | Changed** switch (`files-mode-all` / `files-mode-changed`, app-wide `store.filesMode`, default All) over `panels/FileTree.tsx` (worktree tree; changed files carry a status-coloured name + letter `file-status`, folders containing changes an amber name + dot `file-folder-dot`; git-ignored rows `data-status="ignored"` in the subtle colour; the active file/diff tab's row selected and auto-revealed; right-click Copy path / Copy relative path on a file or folder row, `file-copy-path` / `file-copy-relative-path`, and from v118 Copy / Paste / Delete, `file-tree-copy` / `file-tree-paste` / `file-tree-delete` with the `file-tree-delete-confirm` confirmation; an empty tree's Paste button `file-tree-paste-root`) plus the **Collapse All Button** `files-collapse-all` or `panels/ChangesPanel.tsx` (below) |
 | Review | `tab-review` | `panels/ReviewPanel.tsx`; review accordion and send actions |
 
 `WorkspaceWorkbench` owns the long-lived Specs and Review reads so badges, review flags, and artifact
@@ -442,7 +448,7 @@ the per-file diff tab. `ChangesPanel` remains arrangement-agnostic and is fed it
 | Changes List Row | inline in `ChangesPanel` | `change-item` (`data-active`, `data-viewed`) | Flat changed-file row |
 | Changes Tree | `panels/ChangesTree.tsx` | file rows `change-item`, folders `change-tree-folder` | Folder tree of changed files |
 | Viewed Mark | `panels/ViewedMark.tsx` → `ViewedMark` | `change-viewed` | Check glyph on a row the review tab marked viewed |
-| Diff-Stat Badge | `panels/DiffStatBadge.tsx` | — | Per-file / per-folder `+N −M` |
+| Diff-Stat Badge | `@thinkrail/ui/diff-stat-badge` | — | Per-file / per-folder `+N −M` |
 | Empty state | inline | `changes-empty` | No changes in this scope |
 | Error state | inline | `changes-error` / `changes-retry` | Failed read + Retry |
 
@@ -475,21 +481,53 @@ are the Top Bar's Connection Status and the Chat Header's Session Stats Bar.
 - **Implementation:** `panels/SettingsDialog.tsx` → `SettingsDialog` (store-driven; open state in the
   store so multiple surfaces can open it deep-linked).
 - **Parent:** App Shell (mounted once inside the Top Bar's `<header>`).
-- **Position:** Modal overlay; a two-pane shell (left section rail + scrollable content pane; mobile
-  collapses the rail to a horizontal strip).
+- **Position:** Modal overlay, near full height; a two-pane frame (the nav column — title, Settings
+  Search, Section List — beside a scrollable content pane; mobile turns the Section List into a
+  horizontal strip).
+- **Frame and section vocabulary** (the blocks live in `settingsKit/`):
+
+| Canonical name | Implementation | `data-testid` | Responsibility |
+|---|---|---|---|
+| Section List | `panels/SettingsTabs.tsx` → `SettingsTabs` | `settings-nav-<section>` (`data-active`) | The tablist of sections in three groups (Agent, Interface, System) plus Share feedback; one Tab stop |
+| Settings Search | `panels/SettingsSearchView.tsx` → `SettingsSearchField` | `settings-search` | Searches individual settings; `S` or `/` from the Section List |
+| Search Results | `panels/SettingsSearchView.tsx` → `SettingsSearchResults` | `settings-search-results`, `settings-search-result` | Matching settings, each labelled with its section; Enter jumps to one |
+| Section Page | `settingsKit/SettingsPage.tsx` → `SettingsPage` | `settings-<section>` | A section's title, one-line description and groups |
+| Group | `settingsKit/SettingsGroup.tsx` → `SettingsGroup` | — | A titled run of rows |
+| Scope Tag | `SettingsGroup`'s `scope` | — | **This workspace**, **This project**, **All projects** or **This computer** beside a group title, for settings that are not global |
+| Setting Row | `settingsKit/SettingsRow.tsx` → `SettingsRow` | `data-setting-id` = the catalog id | Label, description, control and row actions (sides) |
+| Changed Tag / Reset | `SettingsRow`'s `reset` | `settings-reset-<id>` | **Changed** shows while a setting differs from its default; **Reset** restores it (Delete does the same) |
+| Choice | `settingsKit/SettingsChoice.tsx` → `SettingsChoice` | per option | Segmented or list choice; an expensive one shows **Press Enter to apply** on its pending option |
+| Settings Tabs | `settingsKit/SettingsTabs.tsx` → `SettingsTabs` | per tab | An underlined tab row that switches a section's view (Extensions: **Installed** / **Discover**); one walk row, ←/→ move and select |
+| Back Row / Sub-view | `SettingsPage`'s `back` | `settings-back` | **‹ <section>** above a sub-view's title (an extension's details, Advanced); Esc on any row goes back to the row it was opened from |
+| Settings List | `settingsKit/SettingsList.tsx` → `SettingsList` | — | A list of rows (servers, templates, presets…): Enter opens, → reaches row actions, Delete removes after a confirm |
+| Jump Flash | `settingsKit/jumpToSetting.ts` | `data-setting-flash` | The brief highlight on the row a search or palette jump lands on |
+
 - **Sections (each its own component):**
 
 | Canonical name | Implementation | Responsibility |
 |---|---|---|
-| Providers | `panels/ProvidersSettings.tsx` → `ProvidersSettings` | In-app provider auth (+ `panels/JetBrainsAiCard.tsx` → `JetBrainsAiCard`) |
-| MCP servers | `panels/McpSettings.tsx` → `McpSettings` (+ `panels/McpServerDialogs.tsx`) | The active workspace's MCP servers (`mcp-server-row`, `mcp-add-dialog`, `mcp-approve-dialog`) |
-| GitHub | `panels/GithubSettings.tsx` → `GithubSettings` | Local GitHub connection status |
-| Appearance | `panels/AppearanceSettings.tsx` → `AppearanceSettings` | Theme picker |
-| Layout | `shell/LayoutSettings.tsx` → `LayoutSettings` (injected into the dialog) | Default/apply/capture workbench presets and side-group limit |
-| Terminal | `panels/TerminalSettings.tsx` → `TerminalSettings` | Terminal replay budget |
-| Templates | `panels/TemplatesSettings.tsx` → `TemplatesSettings` | Global / project prompt templates (`template-row`, `template-starters`) |
-| Privacy | `panels/PrivacySettings.tsx` → `PrivacySettings` | Anonymous-usage-analytics toggle |
-| General | dimmed nav item | "Soon" placeholder |
+| Models | `panels/ModelsSettings.tsx` → `ModelsSettings` | Chat and review models, the GPT context window, prompt cache, visible models |
+| Providers | `panels/ProvidersSettings.tsx` → `ProvidersSettings` | In-app provider auth, JetBrains AI (`panels/JetBrainsAiCard.tsx` → `JetBrainsAiSettings`), custom servers |
+| Subagents | `panels/SubagentsSettings.tsx` → `SubagentsSettings` | Global subagent settings and this workspace's override |
+| Extensions | `panels/ExtensionsSettings.tsx` → `ExtensionsSettings` (+ `ExtensionListRow`, `ExtensionDetails`, `ExtensionsAdvanced`, `extensionsModel`) | **Installed** tab (one list of built-in, community and pi-package items, **Needs attention** pinned first), a **Details View** per item, **Advanced** (extension files added by hand), **Discover** tab (one safety note, search, one listing per line, and a footer with **Install from a link…**, the two galleries and Build your own); **Add extension** selects Discover; the **install dialog** opens at its source step from Install from a link… or at a confirm step from a listing's Install |
+| Skills | `panels/SkillsSettings.tsx` → `SkillsSettings` | App-wide skill defaults: Skills from other agents (`settings-skills`) |
+| MCP servers | `panels/McpSettings.tsx` → `McpSettings` (+ `panels/McpServerDialogs.tsx`) | User and project MCP servers (`mcp-server-row`, `mcp-add-dialog`, `mcp-approve-dialog`); user servers also without a workspace; **Engine features** (`PiBuiltinsGroup`: pi's MCP client and Tool search) |
+| Prompt templates | `panels/TemplatesSettings.tsx` → `TemplatesSettings` | Project / global prompt templates (`template-row`, `template-starters`) |
+| Environment | `panels/EnvironmentSettings.tsx` → `EnvironmentSettings` | The pi config folder and host environment variables (Save / Discard) |
+| Appearance | `panels/AppearanceSettings.tsx` → `AppearanceSettings` | Theme mode, theme lists, contrast, interface zoom (desktop only), custom themes |
+| Text & fonts | `panels/TextFontsSettings.tsx` → `TextFontsSettings` | Interface and code fonts, both line widths, custom fonts |
+| Chat | `panels/ChatSettings.tsx` → `ChatSettings` | Message order, collapse message box when idle, background work card (where the Resources Card opens in newest first), composer size, question panel height |
+| Layout | `shell/LayoutSettings.tsx` → `LayoutSettings` (injected into the dialog) | Presets list, Markdown outline position |
+| Keyboard | `shell/KeyboardSettings.tsx` → `KeyboardSettings` (injected) | Double Shift and the shortcut editor, a tree by area |
+| Language | `panels/LanguageSettings.tsx` → `LanguageSettings` | Interface language and the language files folder |
+| Voice input | `panels/VoiceSettings.tsx` → `VoiceSettings` | Dictation switch, model download, language, shortcut |
+| Terminal | `panels/TerminalSettings.tsx` → `TerminalSettings` | Scrollback and, on Windows, the shell |
+| Workspaces | `panels/WorkspacesSettings.tsx` → `WorkspacesSettings` | The settle period for idle workspaces, the projects folder and the worktree directory (`worktree-directory-input`, `worktree-directory-browse`) |
+| Integrations | `panels/GithubSettings.tsx` → `GithubSettings` | Local GitHub CLI status (section id `github`) |
+| Notifications | `panels/NotificationsSettings.tsx` → `NotificationsSettings` | Attention notifications and browser permission |
+| Privacy | `panels/PrivacySettings.tsx` → `PrivacySettings` | Additional usage-data sharing |
+| Updates | `updates/UpdateSettings.tsx` → `UpdateSettings` (injected, desktop only) | Software updates |
+| Share feedback | `panels/FeedbackSettings.tsx` → `FeedbackSettings` | Survey, Discord and email |
 
 ---
 
@@ -533,8 +571,7 @@ App-level dialog/popover instances built on those primitives:
   are still the **Dropdown Menu** primitive plus a shared right-click handler — call that one the
   "Row Actions Menu". Both wear the same look via `packages/ui/menu-styles.ts`.
 - **Drawer** — there is **no drawer** primitive or component. The mobile single-view shell is designed
-  but not built; do not use "Drawer" for any current region. The **Resources Inspector** is an in-place
-  non-modal **Dialog** (`DialogPanel`), not a drawer.
+  but not built; do not use "Drawer" for any current region.
 - **Toolbar** — there is no `Toolbar` component; the slim per-panel control rows (Changes Header, the
   Diff Pane header, the Review Toolbar, the view toggles) are inline. Use **Panel Header** / **Panel Toolbar** descriptively,
   not as component names.
@@ -589,7 +626,7 @@ its alternatives in parentheses.
 
 - **Chat View** — the whole conversation surface.
 - **Chat Header** — its top bar. **Session Stats Bar**, **Resources Trigger**, **Skills Button**.
-- **Resources** — **Resources Trigger**, **Resources Dock**, **Resources Inspector**, **Resource Row**,
+- **Resources** — **Resources Trigger**, **Resources Card**, **Resources Tool** (with the **Resources Roster**), **Resource Row**,
   **Command Log View**, **Subagent Transcript Pane**, **Stop-All Action**, **Still-Running Chip**.
 - **Message List** (alt: Transcript). Units: **Turn** (pi message), **Row** (derived render unit).
 - Row renderers: **User Message**, **Assistant Markdown**, **System Notice**, **Error Turn**,
@@ -598,7 +635,7 @@ its alternatives in parentheses.
 - **Tool Card** (frame) / **Tool Renderer** (body): **Bash Card**, **Read Card**, **Write Card**,
   **Edit Card**, **Ask-User-Question Card**, **Visualization Card**, **Web Card**, **Default Tool
   Renderer**.
-- **Composer** — the prompt input. **Model Selector**, **Thinking Selector**, **Slash-Command Menu**,
+- **Composer** — the prompt input. **Model-Effort Picker**, **Slash-Command Menu**,
   **Send Button**, **History-Open Button**, **Slot Hint Chip**.
 - **History Overlay** — **Results List**, **Preview Pane**, **Scope Picker**, **Jump Action**,
   **Save-as-Template Action**.
@@ -631,8 +668,11 @@ its alternatives in parentheses.
 
 **Settings**
 
-- **Settings Dialog** with sections: **Providers**, **GitHub**, **Appearance**, **Layout**,
-  **Terminal**, **Templates**, **Privacy**.
+- **Settings Dialog** — **Section List**, **Settings Search** and **Search Results**, a **Section Page** of
+  **Groups** (with a **Scope Tag**) and **Setting Rows** (with **Changed** and **Reset**), **Choice**,
+  **Settings List**, **Jump Flash**. Sections: Agent (**Models**, **Providers**, **Subagents**, **Extensions**, **Skills**, **MCP servers**, **Prompt templates**, **Environment**), Interface (**Appearance**, **Text &
+  fonts**, **Chat**, **Layout**, **Keyboard**, **Language**, **Voice input**, **Terminal**), System
+  (**Workspaces**, **Integrations**, **Notifications**, **Privacy**, **Updates**), and **Share feedback**.
 
 **Shared primitives**
 

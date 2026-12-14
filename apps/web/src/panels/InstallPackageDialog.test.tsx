@@ -14,6 +14,7 @@ import {
 	InstallPackageBody,
 	type InstallStep,
 	installFailureOutcome,
+	installFailureText,
 	installStepHeader,
 	sourceDisplayName,
 } from "./InstallPackageDialog";
@@ -67,6 +68,7 @@ function render(
 	catalog: PiPackagesCatalog | null,
 	step: InstallStep = { kind: "form" },
 	source = "",
+	{ showcaseLink = false, projectName }: { showcaseLink?: boolean; projectName?: string } = {},
 ) {
 	return renderToStaticMarkup(
 		<TooltipProvider>
@@ -76,27 +78,50 @@ function render(
 				scope="user"
 				catalog={catalog}
 				workspaceId={workspaceId}
+				projectName={projectName}
+				showcaseLink={showcaseLink}
 				onSourceChange={() => {}}
 				onScopeChange={() => {}}
 				onSubmit={() => {}}
 				onCancel={() => {}}
 				onBack={() => {}}
 				onDone={() => {}}
+				onInstallGlobally={() => {}}
 			/>
 		</TooltipProvider>,
 	);
 }
 
-test("the form offers both scopes with a trusted workspace and shows the settings path", () => {
-	const markup = render("w1", CATALOG);
+test("the form asks where it should work, names the project and shows the settings path", () => {
+	const markup = render("w1", CATALOG, { kind: "form" }, "", { projectName: "sample-project" });
 	expect(markup).toContain('data-step="form"');
 	expect(markup).toContain('data-testid="install-package-source"');
-	expect(markup).toContain('data-testid="install-package-scope-project"');
+	expect(markup).toContain("Where should it work?");
+	expect(markup).toMatch(/data-testid="install-package-scope-user"[^>]*>[\s\S]*?All my projects/);
+	expect(markup).toMatch(
+		/data-testid="install-package-scope-project"[^>]*>[\s\S]*?Only sample-project/,
+	);
+	expect(markup).not.toContain("Global");
+	expect(markup).not.toContain("This repository only");
+	expect(markup).toMatch(/data-testid="install-package-scope" data-layout="list"/);
+	const project = markup.match(
+		/<button[^>]*data-testid="install-package-scope-project"[^>]*>/,
+	)?.[0];
+	expect(project).toBeDefined();
+	expect(project).not.toMatch(/\bh-32\b/);
+	expect(markup).toMatch(/class="[^"]*\bwrap-anywhere\b[^"]*">Only sample-project</);
+	expect(render("w1", CATALOG)).toContain("Only this project");
 	expect(markup).toContain(CATALOG.settingsPath);
 	expect(markup).not.toContain("install-package-notice");
 	expect(markup).toContain('data-testid="install-package-source-help"');
 	expect(markup).toContain('aria-label="What can I paste here?"');
-	expect(markup).toContain('data-testid="packages-gallery-link"');
+	expect(markup).toContain('href="https://pi.dev/packages"');
+	expect(markup).not.toContain("extensions-gallery-link");
+	const noDiscover = render("w1", CATALOG, { kind: "form" }, "", { showcaseLink: true });
+	expect(noDiscover).toContain('href="https://thinkrail.ai/extensions/"');
+	expect(noDiscover.indexOf('data-testid="extensions-gallery-link"')).toBeLessThan(
+		noDiscover.indexOf('data-testid="packages-gallery-link"'),
+	);
 	expect(markup).toMatch(/data-testid="install-package-submit"[^>]*disabled/);
 	const typed = render("w1", CATALOG, { kind: "form" }, "npm:@acme/pi-jira@1.4.2");
 	expect(typed).toContain('data-testid="install-package-echo"');
@@ -140,14 +165,18 @@ test("installing, installed and failed steps", () => {
 			],
 		},
 	});
-	expect(installed).toContain("Installed globally");
+	expect(installed).toContain("Works in all your projects.");
 	expect(installed).toContain("jira_search");
 	expect(installed).toContain("/jira");
 	expect(installed).toContain("skill: triage");
 	expect(installed).toContain("/standup");
 	expect(installed).not.toContain("install-package-installed-toggle");
-	expect(installed).toContain("Installed globally");
 	expect(installed).toContain('data-testid="install-package-done"');
+	const repository = { kind: "installed", summary: { ...SUMMARY, scope: "project" } } as const;
+	expect(render("w1", CATALOG, repository, "", { projectName: "sample-project" })).toContain(
+		"Works only in sample-project.",
+	);
+	expect(render("w1", CATALOG, repository)).toContain("Works only in this project.");
 
 	const failed = render("w1", CATALOG, {
 		kind: "failed",
@@ -190,12 +219,54 @@ test("only a failure the host raised before persisting means nothing was added",
 	expect(installFailureOutcome(new RequestTimeoutError("slow"))).toBe("timedOut");
 });
 
-test("each step has its dialog title", () => {
-	expect(installStepHeader(t, { kind: "form" }).title).toBe("Install a pi package");
-	expect(installStepHeader(t, { kind: "installing", name: "x" }).title).toBe("Installing x…");
-	expect(installStepHeader(t, { kind: "installed", summary: SUMMARY }).title).toBe(
-		"Installed @acme/pi-jira · 1.4.2",
+test("an install failure says what happened and keeps npm's text as details", () => {
+	const npm =
+		"npm install nope --prefix /p --legacy-peer-deps --no-audit --no-fund failed with code 1:\nnpm error code E404";
+	expect(installFailureText(t, new RequestError("PACKAGE_NOT_FOUND", npm))).toEqual({
+		message: t("settings.packages.installDialog.failedNotFound"),
+		details: npm,
+	});
+	expect(installFailureText(t, new RequestError("PACKAGE_REGISTRY_UNREACHABLE", npm)).message).toBe(
+		"Couldn't reach the npm registry. Check your internet connection or proxy, then retry.",
 	);
+	expect(installFailureText(t, new RequestError("PACKAGE_INSTALL_FAILED", npm))).toEqual({
+		message: "The install stopped with an error. The details say why.",
+		details: npm,
+	});
+	expect(installFailureText(t, new RequestError("PACKAGE_OFFLINE", "pi is offline"))).toEqual({
+		message: "pi is offline",
+	});
+	expect(installFailureText(t, new RequestTimeoutError("slow")).details).toBeUndefined();
+	expect(installFailureOutcome(new RequestError("PACKAGE_NOT_FOUND", npm))).toBe("nothingAdded");
+	expect(installFailureOutcome(new RequestError("PACKAGE_REGISTRY_UNREACHABLE", npm))).toBe(
+		"nothingAdded",
+	);
+	const failed = render("w1", CATALOG, {
+		kind: "failed",
+		name: "nope",
+		message: t("settings.packages.installDialog.failedNotFound"),
+		details: npm,
+		outcome: "nothingAdded",
+	});
+	expect(failed).toContain("npm couldn&#x27;t find this package");
+	expect(failed).toContain('data-testid="install-package-error-details-toggle"');
+	expect(failed).toContain('aria-expanded="false"');
+	expect(failed).not.toContain("E404");
+	expect(
+		render("w1", CATALOG, { kind: "failed", name: "x", message: "m", outcome: "unknown" }),
+	).not.toContain("install-package-error-details-toggle");
+});
+
+test("each step has its dialog title", () => {
+	expect(installStepHeader(t, { kind: "form" })).toEqual({
+		title: "Install from a link",
+		description: "Paste a pi.dev or npm link, an npm name, a git URL or a folder.",
+	});
+	expect(installStepHeader(t, { kind: "installing", name: "x" }).title).toBe("Installing x…");
+	expect(installStepHeader(t, { kind: "installed", summary: SUMMARY })).toEqual({
+		title: "@acme/pi-jira is ready",
+		description: "New chats have it now. Open chats get it after their current reply.",
+	});
 	expect(
 		installStepHeader(t, { kind: "failed", name: "x", message: "m", outcome: "nothingAdded" }),
 	).toEqual({
@@ -234,17 +305,116 @@ test("a pasted `pi install -l …` line selects the repository scope when it is 
 						projectSettingsPath: "/repo/.pi/settings.json",
 					}}
 					workspaceId="w1"
+					projectName="sample-project"
+					showcaseLink={false}
 					onSourceChange={() => {}}
 					onScopeChange={() => {}}
 					onSubmit={() => {}}
 					onCancel={() => {}}
 					onBack={() => {}}
 					onDone={() => {}}
+					onInstallGlobally={() => {}}
 				/>
 			</TooltipProvider>,
 		);
 	source = "pi install -l npm:@acme/pi-jira";
 	if (parsePiPackageInput(source).local) scope = "project";
-	expect(render()).toContain('data-testid="install-package-scope-project" data-active="true"');
+	expect(render()).toMatch(/data-active="true"[^>]*data-testid="install-package-scope-project"/);
 	expect(render()).toContain("npm · @acme/pi-jira");
+});
+
+const PALETTE_ENTRY = {
+	name: "@thinkrail/example-extension-palette",
+	title: "Palette",
+	description: "Colour palettes in chat.",
+	enabled: true,
+	tools: ["color_palette"],
+	hasChildExtensions: false,
+	settings: [
+		{ key: "contrast", default: true, title: "Contrast ratings", description: "Add WCAG ratings." },
+	],
+	kind: "installed" as const,
+	source: "/Users/me/palette",
+	version: "0.1.0",
+	state: "loaded" as const,
+	web: { url: "/extensions/p/0.1.0-abc/dist/web.js" },
+};
+
+test("an installed extension says its kind and shows its tools, chat cards and own settings", () => {
+	const summary = {
+		...SUMMARY,
+		name: PALETTE_ENTRY.name,
+		resources: [],
+		installed: "extension" as const,
+		extension: PALETTE_ENTRY,
+	};
+	const markup = render("w1", CATALOG, { kind: "installed", summary });
+	expect(markup).toContain('data-kind="extension"');
+	expect(markup).toContain("A ThinkRail extension");
+	expect(markup).toContain("color_palette");
+	expect(markup).toContain('data-testid="install-package-cards"');
+	expect(markup).toContain("Contrast ratings");
+	expect(markup).toContain("Add WCAG ratings.");
+	expect(markup).not.toContain("install-package-applies");
+	expect(installStepHeader(t, { kind: "installed", summary }).title).toBe("Palette is ready");
+	const plain = render("w1", CATALOG, {
+		kind: "installed",
+		summary: { ...SUMMARY, installed: "package" },
+	});
+	expect(plain).toContain('data-kind="package"');
+	expect(plain).toContain("A pi package.");
+	const bare = render("w1", CATALOG, {
+		kind: "installed",
+		summary: { ...SUMMARY, resources: [], installed: "extension" },
+	});
+	expect(bare).toContain('data-kind="extension"');
+});
+
+test("a repository-scope extension offers to install globally instead of a dead end", () => {
+	const markup = render("w1", CATALOG, { kind: "scopeUnsupported", name: "Palette" });
+	expect(markup).toContain('data-testid="install-package-scope-unsupported"');
+	expect(markup).toContain("Extensions install for you");
+	expect(markup).toMatch(
+		/data-testid="install-package-install-globally"[^>]*>Install for all my projects/,
+	);
+	expect(markup).toContain('data-testid="install-package-back"');
+	expect(installStepHeader(t, { kind: "scopeUnsupported", name: "Palette" }).title).toBe(
+		"Palette installs for you only",
+	);
+});
+
+test("a Discover preset opens at the confirm step with what it adds, its source and the trust statement", () => {
+	const preset = {
+		source: "npm:thinkrail-ext-weather",
+		title: "Weather",
+		version: "1.2.0",
+		author: "Jane Doe",
+		description: "Forecasts in chat.",
+		halves: ["server", "web"] as const,
+	};
+	const markup = render(null, CATALOG, { kind: "confirm", preset });
+	expect(markup).toContain('data-step="confirm"');
+	expect(markup).toMatch(
+		/data-testid="install-package-confirm-adds"[^>]*>Adds agent features · chat cards</,
+	);
+	expect(markup.indexOf("install-package-confirm-adds")).toBeLessThan(
+		markup.indexOf('data-testid="install-package-confirm"'),
+	);
+	expect(markup).toContain("npm:thinkrail-ext-weather");
+	expect(markup).toMatch(/data-testid="install-package-confirm-trust"[^>]*data-variant="warning"/);
+	expect(markup).toContain("runs code on this machine");
+	expect(markup).toContain('data-testid="install-package-confirm"');
+	expect(markup).not.toContain("install-package-scope");
+	expect(markup).not.toContain("gallery-link");
+	expect(installStepHeader(t, { kind: "confirm", preset })).toEqual({
+		title: "Install Weather?",
+		description: "by Jane Doe · v1.2.0",
+	});
+	const bare = { source: "npm:x", title: "X" };
+	expect(render(null, CATALOG, { kind: "confirm", preset: bare })).not.toContain(
+		"install-package-confirm-adds",
+	);
+	expect(installStepHeader(t, { kind: "confirm", preset: bare }).description).toBe(
+		"From the community catalog",
+	);
 });

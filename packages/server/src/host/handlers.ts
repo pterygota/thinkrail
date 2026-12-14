@@ -2,9 +2,11 @@ import { mkdirSync } from "node:fs";
 import type {
 	Ack,
 	OpenBranchReview,
+	Project,
 	ReviewComment,
 	ReviewFixDetails,
 	ReviewSendResult,
+	SettledRemovalResult,
 	TemplateReadLocation,
 	ThinkingLevel,
 	WireModel,
@@ -16,6 +18,8 @@ import type {
 import {
 	BRANCH_STATUS_PROTOCOL_VERSION,
 	isControlMessage,
+	isSpeechModel,
+	PR_COMPARE_BODY_PROTOCOL_VERSION,
 	WORKSPACE_SETTLE_PROTOCOL_VERSION,
 } from "@thinkrail/contracts";
 import { CodedError } from "@thinkrail/shared/codedError";
@@ -28,17 +32,19 @@ import {
 	clampThinkingForModel,
 	clearQueueSession,
 	compactSession,
-	createSession,
 	deleteSession,
 	disableAnthropicExtraUsageWarning,
+	disableSessionServerFallback,
 	ensureSessionAttached,
 	followUpSession,
+	getContextBreakdown,
 	getResourceHistoryPage,
 	getSessionCommands,
 	getSessionMessages,
 	getSessionResources,
 	getSessionStats,
 	getSessionWorkspaceId,
+	hasBusySession,
 	hasSession,
 	isHostResourceId,
 	isMcpLoginId,
@@ -51,14 +57,17 @@ import {
 	listSessions,
 	listSkillCatalog,
 	listSkillCommands,
+	listSubagentCatalog,
 	markWorkspaceRead,
 	markWorkspaceUnread,
 	notifyExtUi,
 	nudgeSession,
+	PROJECT_SKILL_ROOTS,
 	probeCustomEndpoint,
 	projectTrustSummary,
 	promptSession,
 	readBackgroundCommandOutput,
+	readCacheWarmingSetting,
 	readChildTranscript,
 	refreshAvailableModels,
 	refreshSubagentConcurrency,
@@ -81,6 +90,7 @@ import {
 	stopAllSubagents,
 	stopBackgroundCommand,
 	stopSubagent,
+	writeCacheWarmingMode,
 } from "../agent";
 import {
 	type AdditionalAnalyticsCapture,
@@ -90,6 +100,14 @@ import {
 	type SendMode,
 	track,
 } from "../analytics";
+import {
+	discardArtifact,
+	listArtifacts,
+	prepareArtifactsDestination,
+	removeWorkspaceArtifacts,
+	restoreArtifact,
+	withUserRemoval,
+} from "../artifacts";
 import { suggestPrDescription } from "../assist";
 import {
 	cancelLogin,
@@ -105,12 +123,24 @@ import {
 	startProxyJbcentral,
 	updateJbcentral,
 } from "../auth";
-import { findBranchReviewOutcome, providerFromRemoteUrl } from "../branch-review";
+import {
+	getPullRequest,
+	listPullRequestAuthors,
+	listPullRequests,
+	providerFromRemoteUrl,
+	pullRequestSizes,
+} from "../branch-review";
 import { forgetWorkspaceChanges, revertChange, undoChange } from "../changes";
 import { selectDirectory } from "../dialog";
-import { listAvailableEditors, openEditor, revealInFileManager } from "../editors";
+import {
+	listAvailableEditors,
+	openEditor,
+	openWithDefaultApp,
+	revealInFileManager,
+	revealItemInFileManager,
+} from "../editors";
 import { hostEnvironmentStatus, updateHostEnvironment } from "../environment";
-import { listExtensionCatalog } from "../extensions";
+import { createExtensionQueries, listExtensionCatalog } from "../extensions";
 import {
 	completeSurvey,
 	confirmInAppSurvey,
@@ -124,7 +154,16 @@ import {
 	surveyResponse,
 } from "../feedback";
 import { fontsDir, listInstalledFonts, readUserFonts } from "../fonts";
-import { readDir, readFile } from "../fs";
+import {
+	copyWorktreeEntry,
+	deleteWorktreeEntry,
+	moveWorktreeEntry,
+	readDir,
+	readFile,
+	renameWorktreeEntry,
+	resolveWorktreeEntry,
+	resolveWorktreeFile,
+} from "../fs";
 import {
 	commitsAheadOf,
 	countPushDivergence,
@@ -163,6 +202,7 @@ import {
 	inspectCloneDestination,
 	inspectProjectPath,
 	listProjects,
+	moveProject,
 	openProject,
 	renameProject,
 	setProjectGroupEnabled,
@@ -187,12 +227,14 @@ import {
 	sendableComments,
 	updateComment,
 } from "../reviews";
-import { getConfig, noteRecentModel, updateConfig } from "../settings";
-import { evictSpecIndex, projectHasSpecs, specGraph } from "../spec";
+import { getConfig, noteRecentModel, setSubagentEnabled, updateConfig } from "../settings";
+import { evictSpecIndex, evictSpecRoot, projectHasSpecs, specGraph } from "../spec";
+import { cancelSpeechInstall, installSpeech, removeSpeech } from "../speech";
 import {
 	deleteTemplate,
 	getTemplate,
 	listTemplates,
+	PROJECT_TEMPLATE_ROOT,
 	saveTemplate,
 	templateDirs,
 } from "../templates";
@@ -221,25 +263,34 @@ import {
 	updateTodo,
 } from "../todos";
 import { forgetWorkspaceTurns, listTurns } from "../turns";
-import { ensureWatch, stopWatch } from "../watch";
+import { ensureWatch, notifyWorkspacePathsChanged, stopWatch } from "../watch";
 import {
+	assertNotChatsContainer,
+	assertNotChatWorkspace,
+	assertWorkspaceAcceptsInput,
 	awaitWorkspaceCreation,
 	type CreationHandoff,
+	checkWorkspaceRemoval,
 	createWorkspace,
 	dismissWorkspaceCreation,
-	ensureWorkspaceScratchDir,
 	forgetWorkspace,
 	getWorkspace,
+	isChatsContainer,
+	isChatsContainerId,
+	isChatWorkspace,
+	isChatWorkspaceId,
 	listAllWorkspaceRecords,
 	listExistingWorktrees,
 	listWorkspaceCreations,
 	listWorkspaceRecords,
 	listWorkspaces,
+	observedWorkspaceActivity,
 	openExistingWorktree,
+	previewRefPaths,
 	reclaimWorktree,
 	recordWorkspaceActivity,
-	refreshUserOwnedWorkspace,
 	renameWorkspace,
+	resolveWorkspacePath,
 	retryWorkspaceCreation,
 	settleWorkspace,
 	setWorkspaceDiffBase,
@@ -247,12 +298,33 @@ import {
 	setWorkspaceSkillOverride,
 	setWorkspaceSubagentMaxConcurrent,
 	setWorkspaceSubagentsOverride,
+	stageWorktreeRemoval,
 	startWorkspaceCreation,
 	unsettleWorkspace,
 	workspaceDiffStats,
 } from "../workspaces";
 import { ackSend } from "./ackSend";
-import { sessionProviderAnalytics, trackChatStarted } from "./authAnalytics";
+import { copyLocalAttachment } from "./attachments";
+import { sessionProviderAnalytics } from "./authAnalytics";
+import { startChatSession } from "./chatSession";
+import {
+	assertChatOpen,
+	assertSessionDeletable,
+	createChat,
+	deleteChat,
+	historyHiddenCwd,
+	inspectChat,
+	recoverChatSession,
+	seesChats,
+} from "./chats";
+import { continuationStatus, startContinuation } from "./continuations";
+import { extensionHostServices } from "./extensionHost";
+import {
+	extensionsBrowse,
+	extensionsCheckUpdates,
+	extensionsRemove,
+	extensionsUpdate,
+} from "./extensions";
 import { nudgeBaseRefWorkspaces } from "./fsNudge";
 import { buildHistoryScope } from "./historyScope";
 import { provisionInitialTerminal } from "./initialTerminal";
@@ -270,6 +342,7 @@ import {
 	mcpRevokeToolGrant,
 	mcpSetProjectOverride,
 	mcpSetSessionOverride,
+	mcpSetUserServer,
 	mcpShareWithRepo,
 	mcpTestConnection,
 	mcpUpdate,
@@ -298,11 +371,28 @@ import {
 	observeSetupRead,
 	providerAvailability,
 } from "./productAnalytics";
+import {
+	appendRuleFor,
+	authoringTargetsFor,
+	checkRepeat,
+	createSkillFor,
+	reloadAfterSave,
+	reportRepeatHint,
+} from "./repeatHint";
 import { startPlanReview } from "./requestReview";
 import { withChangeLock, withReviewLock } from "./reviewLock";
 import { runObservation } from "./runAnalytics";
-import { scheduleLifecyclePass } from "./settledLifecycle";
+import { hostSearch, publishSearchText } from "./search";
+import { trailingSingleFlight } from "./sessionStateList";
+import {
+	checkSettledRemoval,
+	findWorkspaceReviewOutcome,
+	reviewOpen,
+	scheduleLifecyclePass,
+	stampTerminalActivity,
+} from "./settledLifecycle";
 import { taskObservation } from "./taskAnalytics";
+import { resolveTerminalPaths } from "./terminalPaths";
 import {
 	claimItemFix,
 	clearChangesRequestedIfResolved,
@@ -313,6 +403,16 @@ import {
 } from "./todoReview";
 
 const log = logger("host");
+
+const extensionQueries = createExtensionQueries({
+	isDisabled: (name) => getConfig().disabledExtensions.includes(name),
+	services: extensionHostServices,
+});
+
+/** After a `disabledExtensions` change: stops and drops the query tables of the extensions now off. */
+export function releaseDisabledExtensionQueries(): void {
+	extensionQueries.releaseDisabled();
+}
 
 export interface RequestContext {
 	clientKey: string;
@@ -328,14 +428,78 @@ type WsHandler<M extends WsMethodName> = (
 
 type WsHandlers = { [M in WsMethodName]: WsHandler<M> };
 
-async function archiveTeardown(ws: Workspace): Promise<void> {
+async function archiveTeardown(ws: Workspace, reclaim: boolean): Promise<void> {
 	try {
 		await removeWorkspaceSessions(ws.id, ws.worktreePath);
 		await settleChangeArtifacts(ws.id);
-		await reclaimWorktree(ws);
+		if (reclaim) await reclaimWorktree(ws);
 	} catch {
 		log.warn(`workspace archive teardown failed for ${ws.id}`);
 	}
+}
+
+function archiveWorkspace(id: string, reclaim = true): void {
+	const ws = forgetWorkspace(id);
+	if (!ws) return;
+	evictSpecIndex(ws.id);
+	evictSpecRoot(ws.worktreePath);
+	removeWorkspaceReviews(ws.id);
+	forgetWorkspaceChanges(ws.id);
+	forgetWorkspaceTurns(ws.id);
+	removeWorkspaceArtifacts(ws.id);
+	stopWatch(ws.id);
+	closeWorkspaceTerminals(ws.id);
+	void archiveTeardown(ws, reclaim);
+}
+
+function removeSettledWorkspace(
+	id: string,
+	seenActiveAt: number | undefined,
+): Promise<SettledRemovalResult> {
+	const known = Math.max(seenActiveAt ?? 0, observedWorkspaceActivity(id) ?? 0);
+	return withChangeLock(id, async (): Promise<SettledRemovalResult> => {
+		const current = () => listAllWorkspaceRecords().find((workspace) => workspace.id === id);
+		const ws = current();
+		if (!ws) return { removed: true };
+		if (ws.kind === "default" || isChatWorkspace(ws)) return { removed: false, reason: "unsafe" };
+		const changed = (record: Workspace, seen = known) =>
+			record.settledOverride === "active" || (record.lastActiveAt ?? 0) > seen;
+		if (changed(ws, seenActiveAt ?? 0)) return { removed: false, reason: "changed" };
+		if (hasBusySession(id)) return { removed: false, reason: "running" };
+		const review = await findWorkspaceReviewOutcome(ws, { fresh: true });
+		const open = reviewOpen(review);
+		if (open === null) return { removed: false, reason: "unsafe" };
+		setWorkspaceReview(id, review.value, ws.branch);
+		if (open) return { removed: false, reason: "changed" };
+		await settleChangeArtifacts(id);
+		const [check] = await checkWorkspaceRemoval([id]);
+		if (check?.dirty !== 0 || check.unpushed !== 0 || check.movable !== true) {
+			return { removed: false, reason: "unsafe" };
+		}
+		const latest = current();
+		if (!latest) return { removed: true };
+		if (latest.branch !== ws.branch || changed(latest))
+			return { removed: false, reason: "changed" };
+		if (hasBusySession(id)) return { removed: false, reason: "running" };
+		const staged = await stageWorktreeRemoval(latest);
+		if (!staged) return { removed: false, reason: "unsafe" };
+		const after = current();
+		const busy = hasBusySession(id);
+		if (after && (busy || changed(after))) {
+			if (!(await staged.restore())) {
+				log.warn(`worktree was not restored after a cancelled removal of ${id}`);
+			}
+			return { removed: false, reason: busy ? "running" : "changed" };
+		}
+		if (!(await staged.discard())) {
+			if (!(await staged.restore())) {
+				log.warn(`worktree was not restored after a refused removal of ${id}`);
+			}
+			return { removed: false, reason: "unsafe" };
+		}
+		archiveWorkspace(id, false);
+		return { removed: true };
+	});
 }
 
 async function sendUserMessage(
@@ -345,6 +509,8 @@ async function sendUserMessage(
 	clientKey: string,
 	operation: () => Promise<void>,
 ): Promise<{ ok: true }> {
+	const workspaceId = getSessionWorkspaceId(sessionId);
+	if (workspaceId !== undefined) assertWorkspaceAcceptsInput(workspaceId);
 	const control = isControlMessage(text);
 	const provider = control ? undefined : sessionProviderAnalytics(sessionId);
 	await ackSend(runObservation.send(sessionId, control ? "internal" : "user", operation));
@@ -358,53 +524,40 @@ async function sendUserMessage(
 	return { ok: true };
 }
 
-async function startChat(
-	workspaceId: string,
-	choice: { model?: WireModel; thinkingLevel?: ThinkingLevel },
-): Promise<WsResult<"session.create">> {
-	const ws = getWorkspace(workspaceId);
-	ensureWorkspaceScratchDir(ws);
-	const defaults = await resolveNewChatModel(choice);
-	const created = await createSession({
-		cwd: ws.worktreePath,
-		workspaceId,
-		...(defaults.model ? { model: defaults.model } : {}),
-		thinkingLevel: defaults.thinkingLevel,
-	});
-	if (choice.model && created.model) noteRecentModel(created.model);
-	trackChatStarted({
-		sessionId: created.sessionId,
-		model: defaults.model ? created.model : null,
-	});
-	return created;
-}
-
 const creationClients = new Map<string, string>();
 
-export const workspaceCreationHandoff: CreationHandoff = async (workspace, kickoff) => {
+export const workspaceCreationHandoff: CreationHandoff = async (workspace, kickoff, origin) => {
 	const clientKey = creationClients.get(workspace.id) ?? "";
 	creationClients.delete(workspace.id);
 	provisionInitialTerminal(workspace);
 	if (!kickoff) return {};
 	await ensureWatch(workspace.id, { prewarm: false });
-	const { sessionId } = await startChat(workspace.id, {
-		...(kickoff.model ? { model: kickoff.model } : {}),
-		...(kickoff.thinkingLevel ? { thinkingLevel: kickoff.thinkingLevel } : {}),
-	});
-	if (!kickoff.text && !kickoff.images?.length) return { sessionId };
+	const internal = origin === "agent";
+	const chat = await startChatSession(
+		workspace,
+		{
+			...(kickoff.model ? { model: kickoff.model } : {}),
+			...(kickoff.thinkingLevel ? { thinkingLevel: kickoff.thinkingLevel } : {}),
+		},
+		{ pick: !internal },
+	);
+	const { sessionId } = chat;
+	if (!kickoff.text && !kickoff.images?.length) return chat;
 	let preflighted: () => void = () => {};
 	const preflight = new Promise<void>((resolve) => {
 		preflighted = resolve;
 	});
-	const sent = sendUserMessage("prompt", sessionId, kickoff.text, clientKey, () =>
-		promptSession(sessionId, kickoff.text, kickoff.images, { onPreflight: preflighted }),
-	);
+	const send = () =>
+		promptSession(sessionId, kickoff.text, kickoff.images, { onPreflight: preflighted });
+	const sent = internal
+		? ackSend(runObservation.send(sessionId, "internal", send))
+		: sendUserMessage("prompt", sessionId, kickoff.text, clientKey, send);
 	sent.catch(() => {});
 	try {
 		await Promise.race([preflight, sent]);
-		return { sessionId };
+		return chat;
 	} catch (err) {
-		return { sessionId, kickoffError: err instanceof Error ? err.message : String(err) };
+		return { ...chat, kickoffError: err instanceof Error ? err.message : String(err) };
 	}
 };
 
@@ -414,16 +567,44 @@ function revealDataFolder(dir: string) {
 	return { ok: true } as const;
 }
 
-function resolveTemplateReadDirs(params: TemplateReadLocation) {
+const REF_PREVIEW_ROOTS = [...PROJECT_SKILL_ROOTS, PROJECT_TEMPLATE_ROOT];
+
+function knownProject(projectId: string): Project {
+	const project = listProjects().find((candidate) => candidate.id === projectId);
+	if (!project) throw new Error(`Unknown project: ${projectId}`);
+	return project;
+}
+
+async function projectPreviewCwd(project: Project, baseRef: string | undefined): Promise<string> {
+	const ref = baseRef?.trim();
+	if (!ref) return project.path;
+	return (await previewRefPaths(project, ref, REF_PREVIEW_ROOTS)) ?? project.path;
+}
+
+async function resolveTemplateReadDirs(params: TemplateReadLocation) {
 	const { workspaceId, projectId } = params;
 	if (workspaceId !== undefined && projectId !== undefined) {
 		throw new Error("Template reads accept either workspaceId or projectId, not both");
 	}
 	if (workspaceId !== undefined) return templateDirs(getWorkspace(workspaceId).worktreePath);
 	if (projectId === undefined) return templateDirs();
-	const project = listProjects().find((candidate) => candidate.id === projectId);
-	if (!project) throw new Error(`Unknown project: ${projectId}`);
-	return templateDirs(project.path);
+	return templateDirs(await projectPreviewCwd(knownProject(projectId), params.baseRef));
+}
+
+/** A chat without a project has no project to save into: its folder is private and trashed with it. */
+function authoringCwd(
+	location: { workspaceId?: string; projectId?: string },
+	saving = false,
+): { cwd?: string } {
+	if (location.workspaceId !== undefined && location.projectId !== undefined) {
+		throw new Error("Pass either workspaceId or projectId, not both");
+	}
+	if (location.workspaceId !== undefined) {
+		const workspace = getWorkspace(location.workspaceId);
+		return saving && isChatWorkspace(workspace) ? {} : { cwd: workspace.worktreePath };
+	}
+	if (location.projectId !== undefined) return { cwd: knownProject(location.projectId).path };
+	return {};
 }
 
 function fireReviewPrompt(
@@ -532,25 +713,31 @@ async function sendToFileChat(
 			`review ${workspaceId}: linked chat ${existing} is no longer on disk — starting a new review chat`,
 		);
 	}
-	ensureWorkspaceScratchDir(ws);
-	const defaults = await resolveNewChatModel(opts);
-	const created = await createSession({
-		cwd: ws.worktreePath,
-		workspaceId,
-		...(defaults.model ? { model: defaults.model } : {}),
-		thinkingLevel: defaults.thinkingLevel,
-	});
-	trackChatStarted({
-		sessionId: created.sessionId,
-		model: defaults.model ? created.model : null,
-	});
+	const created = await startChatSession(ws, opts);
 	await markCommentsSent(workspaceId, ids, created.sessionId);
 	fireReviewPrompt(workspaceId, comments, created.sessionId, pkg, capture);
 	return { ...created, reused: false };
 }
 
+const sharedSessionStateList = trailingSingleFlight(() =>
+	listSessionStates(listAllWorkspaceRecords().map(sessionStateWorkspace)),
+);
+
 function sessionStateWorkspace(workspace: Workspace) {
 	return { id: workspace.id, projectId: workspace.projectId, cwd: workspace.worktreePath };
+}
+
+function repositoryProject(projectId: string) {
+	const project = listProjects().find((candidate) => candidate.id === projectId);
+	if (!project) throw new Error(`Unknown project: ${projectId}`);
+	assertNotChatsContainer(project);
+	return project;
+}
+
+function repositoryWorkspace(workspaceId: string, action: string): Workspace {
+	const workspace = getWorkspace(workspaceId);
+	assertNotChatWorkspace(workspace, action);
+	return workspace;
 }
 
 function resourceCwd(workspaceId: string): string {
@@ -641,23 +828,37 @@ const handlers: WsHandlers = {
 		cancelProjectClone(params.operationId, ctx.clientKey);
 		return { ok: true };
 	},
-	"project.list": () =>
-		observeSetupRead(listProjects, (projects) => ({
-			project_present: projects.length > 0 ? "yes" : "no",
-		})),
+	"project.list": (_params, ctx) =>
+		observeSetupRead(
+			() =>
+				listProjects().filter(
+					(project) => seesChats(ctx.protocolVersion) || !isChatsContainer(project),
+				),
+			(projects) => ({
+				project_present: projects.some((project) => !isChatsContainer(project)) ? "yes" : "no",
+			}),
+		),
 	"project.hasSpecs": (params) => {
 		const { projectId } = params;
 		const project = listProjects().find((p) => p.id === projectId);
 		return { hasSpecs: project ? projectHasSpecs(project.path) : false };
 	},
 	"project.close": (params) => {
+		repositoryProject(params.id);
 		closeProject(params.id);
 		return { ok: true } as const;
 	},
-	"project.rename": (params) => renameProject(params.id, params.name),
+	"project.rename": (params) => {
+		repositoryProject(params.id);
+		return renameProject(params.id, params.name);
+	},
+	"project.move": (params) => {
+		repositoryProject(params.id);
+		repositoryProject(params.targetId);
+		return moveProject(params.id, params.targetId, params.placement);
+	},
 	"project.setTrust": async (p) => {
-		const project = listProjects().find((candidate) => candidate.id === p.id);
-		if (!project) throw new Error(`Unknown project: ${p.id}`);
+		const project = repositoryProject(p.id);
 		const acknowledged =
 			p.trusted && project.trusted !== true
 				? await listProjectAliasSkillNames(project.path)
@@ -701,16 +902,25 @@ const handlers: WsHandlers = {
 		creationClients.delete(p.id);
 		return dismissed;
 	},
-	"workspace.listExisting": (params) => listExistingWorktrees(params.projectId),
+	"workspace.listExisting": (params) => {
+		repositoryProject(params.projectId);
+		return listExistingWorktrees(params.projectId);
+	},
 	"workspace.openExisting": async (p) => {
 		return provisionInitialTerminal(
 			await observeSetupAction("worktree_attach", () => openExistingWorktree(p.projectId, p.path)),
 		);
 	},
 	"workspace.rename": (p) => {
-		return renameWorkspace(p.id, p.name);
+		return renameWorkspace(p.id, p.name).workspace;
 	},
-	"workspace.list": async (p) => {
+	"workspace.resolvePath": async (p) => {
+		const match = await resolveWorkspacePath(p.path);
+		if (match) provisionInitialTerminal(getWorkspace(match.workspaceId));
+		return match;
+	},
+	"workspace.list": async (p, ctx) => {
+		if (!seesChats(ctx.protocolVersion) && isChatsContainerId(p.projectId)) return [];
 		const rows = (
 			await listWorkspaces(p.projectId, { includeDiffStats: p.includeDiffStats ?? true })
 		).map((workspace) => ({ ...workspace, ...provisionInitialTerminal(workspace) }));
@@ -720,10 +930,10 @@ const handlers: WsHandlers = {
 		return rows;
 	},
 	"workspace.openReview": async (p, ctx) => {
-		const ws = getWorkspace(p.workspaceId);
+		const ws = repositoryWorkspace(p.workspaceId, "reviewed");
 		const fresh = shouldRefreshOpenReview(p.allowCached);
 		const [outcome, divergence] = await Promise.all([
-			findBranchReviewOutcome(ws.worktreePath, ws.branch, { fresh }),
+			findWorkspaceReviewOutcome(ws, { fresh }),
 			// Only pay the network fetch on a fresh lookup (focus / explicit refresh), not a cached activation.
 			countPushDivergence(ws.worktreePath, ws.branch, { fetch: fresh }),
 		]);
@@ -738,12 +948,12 @@ const handlers: WsHandlers = {
 		};
 	},
 	"workspace.branchStatus": async (p, ctx) => {
-		const ws = getWorkspace(p.workspaceId);
+		const ws = repositoryWorkspace(p.workspaceId, "given a branch status");
 		const fresh = shouldRefreshOpenReview(p.allowCached);
 		const origin = await originUrls(ws.worktreePath);
 		const splitPushUrl = origin.push !== origin.fetch ? origin.push : null;
 		const [outcome, measured, aheadOfBase] = await Promise.all([
-			findBranchReviewOutcome(ws.worktreePath, ws.branch, { fresh }),
+			findWorkspaceReviewOutcome(ws, { fresh }),
 			(splitPushUrl
 				? countPushTargetDivergence(ws.worktreePath, ws.branch, splitPushUrl)
 				: countPushDivergence(ws.worktreePath, ws.branch, {
@@ -774,16 +984,19 @@ const handlers: WsHandlers = {
 		};
 	},
 	"workspace.push": async (p) => {
+		repositoryWorkspace(p.workspaceId, "pushed");
 		recordWorkspaceActivity(p.workspaceId);
 		return pushBranch(p);
 	},
 	"workspace.deleteRemoteBranch": async (p) => {
+		repositoryWorkspace(p.workspaceId, "pushed");
 		recordWorkspaceActivity(p.workspaceId);
 		await deleteRemoteBranch(p);
 		return { ok: true } as const;
 	},
 	"workspace.settle": (params) => settleWorkspace(params.id),
-	"workspace.unsettle": (params) => unsettleWorkspace(params.id),
+	"workspace.unsettle": (params) =>
+		withChangeLock(params.id, async () => unsettleWorkspace(params.id)),
 	"workspace.markUnread": async (params) => ({
 		record: await markWorkspaceUnread(sessionStateWorkspace(getWorkspace(params.id))),
 	}),
@@ -791,22 +1004,22 @@ const handlers: WsHandlers = {
 		records: await markWorkspaceRead(sessionStateWorkspace(getWorkspace(params.id))),
 	}),
 	"workspace.remove": (params) => {
-		const id = params.id;
-		const ws = forgetWorkspace(id);
-		if (ws) {
-			evictSpecIndex(ws.id);
-			removeWorkspaceReviews(ws.id);
-			forgetWorkspaceChanges(ws.id);
-			forgetWorkspaceTurns(ws.id);
-			stopWatch(ws.id);
-			closeWorkspaceTerminals(ws.id);
-			void archiveTeardown(ws);
-		}
+		archiveWorkspace(params.id);
 		return { ok: true } as const;
 	},
+	"workspace.removalCheck": (params) => checkSettledRemoval(params.ids),
+	"workspace.removeSettled": (params) => removeSettledWorkspace(params.id, params.lastActiveAt),
 	"workspace.diffStats": (params) => workspaceDiffStats(params.id),
-	"workspace.openIn": (p) => {
-		openEditor(p.editor, getWorkspace(p.id).worktreePath);
+	"chat.create": (params) => createChat(params),
+	"chat.delete": async (params) => {
+		await deleteChat(params.workspaceId);
+		return { ok: true } as const;
+	},
+	"chat.inspect": (params) => inspectChat(params.workspaceId),
+	"chat.continue": (params) => startContinuation(params.workspaceId, params.projectId),
+	"chat.continuationStatus": (params) => continuationStatus(params.operationId),
+	"workspace.openIn": async (p) => {
+		await openEditor(p.editor, getWorkspace(p.id).worktreePath);
 		return { ok: true } as const;
 	},
 	"workspace.reveal": (params) => {
@@ -814,12 +1027,30 @@ const handlers: WsHandlers = {
 		return { ok: true } as const;
 	},
 	"editor.list": () => listAvailableEditors(),
-	"git.listBranches": (params) => listBranches(params.projectId),
+	"git.listBranches": (params) => {
+		repositoryProject(params.projectId);
+		return listBranches(params.projectId);
+	},
 	"git.prefetch": async (p) => {
+		repositoryProject(p.projectId);
 		const { ok, moved } = await prefetchBranch(p.projectId, p.ref);
 		if (moved) nudgeBaseRefWorkspaces(p.projectId, p.ref);
 		return { ok };
 	},
+	"pr.list": (params) =>
+		listPullRequests(repositoryProject(params.projectId).path, {
+			filter: params.filter,
+			...(params.query ? { query: params.query } : {}),
+			...(params.cursor ? { cursor: params.cursor } : {}),
+		}),
+	"pr.get": (params) => getPullRequest(repositoryProject(params.projectId).path, params.number),
+	"pr.authors": (params) =>
+		listPullRequestAuthors(repositoryProject(params.projectId).path, params.cursor),
+	"pr.sizes": (params) =>
+		pullRequestSizes(
+			repositoryProject(params.projectId).path,
+			Array.isArray(params.numbers) ? params.numbers : [],
+		),
 	"github.authStatus": () => githubAuthStatus(),
 	"github.refresh": () => githubRefresh(),
 	"pr.preview": (params, ctx) =>
@@ -845,10 +1076,22 @@ const handlers: WsHandlers = {
 		await reopenPr(p);
 		return { ok: true } as const;
 	},
-	"pr.open": async (p) => {
-		refreshUserOwnedWorkspace(p.workspaceId);
+	"pr.open": async (p, ctx) => {
 		recordWorkspaceActivity(p.workspaceId);
-		const { branch, ...result } = await observePrAction(() => openPr(p), p.source ?? "other");
+		const { branch, ...result } = await observePrAction(async () => {
+			const opened = await openPr(p);
+			if (
+				opened.action === "compare" &&
+				opened.omittedBody !== undefined &&
+				ctx.protocolVersion !== undefined &&
+				ctx.protocolVersion < PR_COMPARE_BODY_PROTOCOL_VERSION
+			) {
+				throw new Error(
+					"Your branch was pushed, but the review page was not opened: the description is too long for the link and this client cannot show it separately. Copy or save your description before reloading ThinkRail, then try again.",
+				);
+			}
+			return opened;
+		}, p.source ?? "other");
 		if (result.review) {
 			setWorkspaceReview(
 				p.workspaceId,
@@ -867,8 +1110,10 @@ const handlers: WsHandlers = {
 	"fs.readDir": async (p) => {
 		void ensureWatch(p.workspaceId);
 		const nodes = readDir(p.workspaceId, p.path);
+		const workspace = getWorkspace(p.workspaceId);
+		if (isChatWorkspace(workspace)) return nodes;
 		const ignored = await ignoredPaths(
-			getWorkspace(p.workspaceId).worktreePath,
+			workspace.worktreePath,
 			nodes.map((node) => node.path),
 		);
 		return ignored.size === 0
@@ -877,7 +1122,87 @@ const handlers: WsHandlers = {
 	},
 	"fs.readFile": (p) => {
 		void ensureWatch(p.workspaceId);
-		return readFile(p.workspaceId, p.path);
+		return readFile(
+			p.workspaceId,
+			p.path,
+			p.maxBytes === undefined ? {} : { maxBytes: p.maxBytes },
+		);
+	},
+	"fs.copy": (p) => {
+		void ensureWatch(p.destinationWorkspaceId);
+		return withChangeLock(p.destinationWorkspaceId, async () => {
+			prepareArtifactsDestination(p.destinationWorkspaceId, p.destinationDirectory);
+			const { path, written } = await copyWorktreeEntry(p);
+			notifyWorkspacePathsChanged(p.destinationWorkspaceId, written);
+			return { path };
+		});
+	},
+	"fs.delete": (p) => {
+		void ensureWatch(p.workspaceId);
+		return withChangeLock(p.workspaceId, async () => {
+			const { path, directory } = await withUserRemoval(p.workspaceId, p.path, () =>
+				deleteWorktreeEntry(p.workspaceId, p.path),
+			);
+			notifyWorkspacePathsChanged(p.workspaceId, [path], { subtrees: directory });
+			return { ok: true } as const;
+		});
+	},
+	"fs.rename": (p) => {
+		void ensureWatch(p.workspaceId);
+		return withChangeLock(p.workspaceId, async () => {
+			const moved = await withUserRemoval(p.workspaceId, p.path, async () =>
+				renameWorktreeEntry(p.workspaceId, p.path, p.name),
+			);
+			notifyWorkspacePathsChanged(p.workspaceId, [moved.from, ...moved.written], {
+				subtrees: moved.directory,
+			});
+			return { path: moved.path };
+		});
+	},
+	"fs.move": (p) => {
+		void ensureWatch(p.sourceWorkspaceId);
+		void ensureWatch(p.destinationWorkspaceId);
+		const [first, second] =
+			p.sourceWorkspaceId < p.destinationWorkspaceId
+				? [p.sourceWorkspaceId, p.destinationWorkspaceId]
+				: [p.destinationWorkspaceId, p.sourceWorkspaceId];
+		const locked = <T>(operation: () => Promise<T>) =>
+			first === second
+				? withChangeLock(first, operation)
+				: withChangeLock(first, () => withChangeLock(second, operation));
+		return locked(async () => {
+			prepareArtifactsDestination(p.destinationWorkspaceId, p.destinationDirectory);
+			const moved = await withUserRemoval(p.sourceWorkspaceId, p.sourcePath, async () =>
+				moveWorktreeEntry(p),
+			);
+			notifyWorkspacePathsChanged(p.sourceWorkspaceId, [moved.from], {
+				subtrees: moved.directory,
+			});
+			notifyWorkspacePathsChanged(p.destinationWorkspaceId, moved.written);
+			return { path: moved.path };
+		});
+	},
+	"fs.reveal": (p) => {
+		revealItemInFileManager(resolveWorktreeEntry(p.workspaceId, p.path).abs);
+		return { ok: true };
+	},
+	"fs.openExternally": (p) => {
+		openWithDefaultApp(resolveWorktreeFile(p.workspaceId, p.path));
+		return { ok: true };
+	},
+	"artifacts.list": (p) => {
+		void ensureWatch(p.workspaceId);
+		return listArtifacts(p.workspaceId);
+	},
+	"artifacts.restore": (p) =>
+		withChangeLock(p.workspaceId, async () => {
+			restoreArtifact(p.workspaceId, p.path);
+			notifyWorkspacePathsChanged(p.workspaceId, [p.path]);
+			return { ok: true } as const;
+		}),
+	"artifacts.discard": async (p) => {
+		await discardArtifact(p.workspaceId, p.path);
+		return { ok: true } as const;
 	},
 	"spec.graph": (p) => {
 		void ensureWatch(p.workspaceId);
@@ -1041,8 +1366,8 @@ const handlers: WsHandlers = {
 		tabs: listTerminals(params.workspaceId),
 	}),
 	"terminal.write": (p, ctx) => {
-		const workspaceId = writeTerminal(p.id, p.data, ctx.clientKey);
-		if (workspaceId) recordWorkspaceActivity(workspaceId);
+		const workspaceId = writeTerminal(p.id, p.data, ctx.clientKey, assertWorkspaceAcceptsInput);
+		stampTerminalActivity(workspaceId, p.data);
 		return { ok: true } as const;
 	},
 	"terminal.resize": (p, ctx) => {
@@ -1052,19 +1377,42 @@ const handlers: WsHandlers = {
 	"terminal.close": (p) => {
 		return closeTerminalTab(p.workspaceId, p.tabKey, p.force ?? false);
 	},
-	"skill.list": (params) => {
-		const { projectId } = params;
-		const project = listProjects().find((candidate) => candidate.id === projectId);
-		if (!project) throw new Error(`Unknown project: ${projectId}`);
-		return listSkillCommands(project.path, admissionContextFor(project));
+	"terminal.resolvePaths": async (p, ctx) => ({
+		targets: await resolveTerminalPaths(p.id, p.candidates, ctx.clientKey),
+	}),
+	"skill.list": async (params) => {
+		const project = knownProject(params.projectId);
+		return listSkillCommands(
+			await projectPreviewCwd(project, params.baseRef),
+			admissionContextFor(project, {}, getConfig().otherAgentSkills),
+		);
 	},
 	"skills.state": (params) => {
 		const { workspaceId } = params;
 		const ws = getWorkspace(workspaceId);
 		const project = listProjects().find((p) => p.id === ws.projectId);
-		return listSkillCatalog(ws.worktreePath, admissionContextFor(project, ws.skillOverrides ?? {}));
+		return listSkillCatalog(
+			ws.worktreePath,
+			admissionContextFor(project, ws.skillOverrides ?? {}, getConfig().otherAgentSkills),
+		);
+	},
+	"subagent.setEnabled": (p) => {
+		setSubagentEnabled(p?.name, p?.enabled);
+		return { ok: true };
+	},
+	"subagent.list": (p) => {
+		if (p.workspaceId === undefined) return listSubagentCatalog();
+		const ws = getWorkspace(p.workspaceId);
+		const project = listProjects().find((candidate) => candidate.id === ws.projectId);
+		const admission = admissionContextFor(
+			project,
+			ws.skillOverrides ?? {},
+			getConfig().otherAgentSkills,
+		);
+		return listSubagentCatalog(ws.worktreePath, admission.piResourceTrusted);
 	},
 	"extension.list": () => listExtensionCatalog(new Set(getConfig().disabledExtensions)),
+	"extension.query": (p) => extensionQueries.query(p),
 	"packages.list": (p) => packagesList(p),
 	"packages.install": (p) => packagesInstall(p),
 	"packages.remove": (p) => packagesRemove(p),
@@ -1072,17 +1420,37 @@ const handlers: WsHandlers = {
 	"packages.checkUpdates": (p) => packagesCheckUpdates(p),
 	"packages.setResourceEnabled": (p) => packagesSetResourceEnabled(p),
 	"packages.reveal": (p) => packagesReveal(p),
+	"extensions.remove": (p) => extensionsRemove(p),
+	"extensions.update": (p) => extensionsUpdate(p),
+	"extensions.checkUpdates": (p) => extensionsCheckUpdates(p),
+	"extensions.browse": (p) => extensionsBrowse(p),
 	"locales.list": () => readLocalLocales(),
 	"locales.reveal": () => revealDataFolder(localesDir()),
 	"themes.list": () => readUserThemes(),
 	"themes.reveal": () => revealDataFolder(themesDir()),
 	"fonts.list": () => readUserFonts(),
+	"attachments.copyLocal": (p) => copyLocalAttachment(p.workspaceId, p.path),
 	"fonts.installed": () => listInstalledFonts(),
 	"fonts.reveal": () => revealDataFolder(fontsDir()),
+	"speech.install": (p) => {
+		if (!isSpeechModel(p.model)) throw new Error("unknown voice model");
+		installSpeech(p.model);
+		return { ok: true };
+	},
+	"speech.cancelInstall": () => {
+		cancelSpeechInstall();
+		return { ok: true };
+	},
+	"speech.remove": async () => {
+		await removeSpeech();
+		return { ok: true };
+	},
 	"project.acknowledgeSkills": (p) => {
+		repositoryProject(p.id);
 		return acknowledgeProjectSkills(p.id, p.names);
 	},
 	"project.setSkillEnabled": (p) => {
+		repositoryProject(p.id);
 		return setProjectSkillEnabled(p.id, p.name, p.enabled);
 	},
 	"project.aliasSkills": (params) => {
@@ -1098,13 +1466,17 @@ const handlers: WsHandlers = {
 		return projectTrustSummary(project.path);
 	},
 	"project.setGroupEnabled": (p) => {
+		repositoryProject(p.id);
 		return setProjectGroupEnabled(p.id, p.group, p.enabled);
 	},
 	"project.skills": (params) => {
 		const { projectId } = params;
 		const project = listProjects().find((p) => p.id === projectId);
 		if (!project) throw new Error(`Unknown project: ${projectId}`);
-		return listSkillCatalog(project.path, admissionContextFor(project));
+		return listSkillCatalog(
+			project.path,
+			admissionContextFor(project, {}, getConfig().otherAgentSkills),
+		);
 	},
 	"workspace.setSkillOverride": (p) => {
 		return setWorkspaceSkillOverride(p.id, p.name, p.override);
@@ -1129,7 +1501,14 @@ const handlers: WsHandlers = {
 		await reloadSessionResources(params.sessionId);
 		return { ok: true } as const;
 	},
-	"session.create": (p) => startChat(p.workspaceId, p),
+	"session.create": async (p) => {
+		const ws = getWorkspace(p.workspaceId);
+		if (isChatWorkspace(ws)) {
+			const { workspace: _workspace, ...created } = await recoverChatSession(ws.id, p);
+			return created;
+		}
+		return startChatSession(ws, p, { pick: true });
+	},
 	"session.prompt": (p, ctx) => {
 		return sendUserMessage("prompt", p.sessionId, p.text, ctx.clientKey, () =>
 			promptSession(p.sessionId, p.text, p.images),
@@ -1174,6 +1553,7 @@ const handlers: WsHandlers = {
 		return { ok: true } as const;
 	},
 	"session.delete": async (p) => {
+		assertSessionDeletable(p.workspaceId);
 		await deleteSession(p.sessionId, p.workspaceId, getWorkspace(p.workspaceId).worktreePath);
 		await removeSessionTodoWindows(p);
 		return { ok: true } as const;
@@ -1191,6 +1571,7 @@ const handlers: WsHandlers = {
 		noteRecentModel(await setSessionModel(p.sessionId, p.model));
 		return { ok: true } as const;
 	},
+	"session.disableServerFallback": (p) => disableSessionServerFallback(p.sessionId),
 	"session.setThinkingLevel": (p) => {
 		setSessionThinkingLevel(p.sessionId, p.level);
 		return { ok: true } as const;
@@ -1200,9 +1581,13 @@ const handlers: WsHandlers = {
 		return { ok: true } as const;
 	},
 	"session.getStats": (params) => getSessionStats(params.sessionId),
+	"session.getContextBreakdown": (params) => getContextBreakdown(params.sessionId),
 	"session.getCommands": (params) => getSessionCommands(params.sessionId),
-	"session.list": async (params) => {
+	"session.list": async (params, ctx) => {
 		const { workspaceId } = params;
+		if (!seesChats(ctx.protocolVersion) && isChatWorkspaceId(workspaceId)) {
+			throw new Error(`Unknown workspace: ${workspaceId}`);
+		}
 		const summaries = await listSessions(workspaceId, getWorkspace(workspaceId).worktreePath);
 		return summaries.map((summary) => {
 			try {
@@ -1215,8 +1600,12 @@ const handlers: WsHandlers = {
 			}
 		});
 	},
-	"session.stateList": () =>
-		listSessionStates(listAllWorkspaceRecords().map(sessionStateWorkspace)),
+	"session.stateList": async (_params, ctx) => {
+		const records = await sharedSessionStateList();
+		return seesChats(ctx.protocolVersion)
+			? records
+			: records.filter((record) => !isChatWorkspaceId(record.workspaceId));
+	},
 	"session.acknowledgeCompletion": (p) => {
 		return acknowledgeCompletion(p.sessionId, p.completionId);
 	},
@@ -1250,6 +1639,7 @@ const handlers: WsHandlers = {
 	"mcp.setSessionOverride": (params) => mcpSetSessionOverride(params),
 	"mcp.approve": (params) => mcpApprove(params),
 	"mcp.shareWithRepo": (params) => mcpShareWithRepo(params),
+	"mcp.setUserServer": (params) => mcpSetUserServer(params),
 	"mcp.reconnect": (params) => mcpReconnect(params),
 	"mcp.login": (params, ctx) => mcpLogin(params, ctx.clientKey),
 	"mcp.logout": (params, ctx) => mcpLogout(params, ctx.clientKey),
@@ -1302,8 +1692,11 @@ const handlers: WsHandlers = {
 		);
 		return { ok: true, targeted } as const;
 	},
-	"subagent.getTranscript": (p) => {
-		getWorkspace(p.workspaceId);
+	"subagent.getTranscript": async (p) => {
+		const workspace = getWorkspace(p.workspaceId);
+		await ensureSessionAttached(p.parentSessionId, p.workspaceId, workspace.worktreePath).catch(
+			() => false,
+		);
 		return readChildTranscript(p.workspaceId, p.parentSessionId, p.childSessionId);
 	},
 	"session.extUiReply": (params) => {
@@ -1331,6 +1724,8 @@ const handlers: WsHandlers = {
 	"model.setContextWindow": (p) => {
 		return setModelContextWindow(p.target, p.contextWindow);
 	},
+	"cacheWarming.get": () => readCacheWarmingSetting(),
+	"cacheWarming.set": (p) => writeCacheWarmingMode(p.mode),
 	"customEndpoints.list": () => listCustomEndpoints(),
 	"customEndpoints.probe": (p) => probeCustomEndpoint(p),
 	"customEndpoints.save": (p) => saveCustomEndpoint(p),
@@ -1444,9 +1839,12 @@ const handlers: WsHandlers = {
 		reportClientError(typeof params === "object" && params !== null ? params : {});
 		return { ok: true } as const;
 	},
-	"history.search": (p) => {
-		const { filter, labels } = buildHistoryScope(p.scope, listProjects(), (projectId) =>
-			listWorkspaceRecords(projectId),
+	"history.search": (p, ctx) => {
+		const { filter, labels } = buildHistoryScope(
+			p.scope,
+			listProjects(),
+			(projectId) => listWorkspaceRecords(projectId),
+			historyHiddenCwd(ctx.protocolVersion),
 		);
 		return getHistoryIndex().search({
 			query: p.query,
@@ -1456,8 +1854,40 @@ const handlers: WsHandlers = {
 		});
 	},
 
+	"history.repeat": (p) =>
+		checkRepeat({
+			text: p.text,
+			...(p.sessionId ? { sessionId: p.sessionId } : {}),
+			...authoringCwd(p),
+		}),
+	"repeatHint.report": (p) => {
+		reportRepeatHint(p.action, p.fingerprint);
+		return { ok: true } as const;
+	},
+	"authoring.targets": (p) => authoringTargetsFor(authoringCwd(p, true).cwd),
+	"skill.create": (p) =>
+		createSkillFor({
+			scope: p.scope,
+			name: p.name,
+			content: p.content,
+			...authoringCwd(p, true),
+			...(p.sessionId ? { sessionId: p.sessionId } : {}),
+		}),
+	"rule.append": (p) =>
+		appendRuleFor({
+			scope: p.scope,
+			text: p.text,
+			...authoringCwd(p, true),
+			...(p.sessionId ? { sessionId: p.sessionId } : {}),
+		}),
+
+	"search.query": (p, ctx) => hostSearch().query(p, { chats: seesChats(ctx.protocolVersion) }),
+	"search.text": (p, ctx) =>
+		hostSearch().text(ctx.clientKey, p, (batch) => publishSearchText(ctx.clientKey, batch)),
+	"search.preview": (p, ctx) => hostSearch().preview(p, { chats: seesChats(ctx.protocolVersion) }),
+
 	"review.get": async (p) => {
-		ensureWatch(p.workspaceId);
+		void ensureWatch(p.workspaceId);
 		return markClientStale(await getReviewSnapshot(p.workspaceId), p.workspaceId);
 	},
 	"review.commentAdd": (p) => {
@@ -1536,15 +1966,16 @@ const handlers: WsHandlers = {
 			return { sessions };
 		});
 	},
-	"template.list": (params) => ({
-		templates: listTemplates(resolveTemplateReadDirs(params)),
+	"template.list": async (params) => ({
+		templates: listTemplates(await resolveTemplateReadDirs(params)),
 	}),
-	"template.get": (p) => {
-		return getTemplate(resolveTemplateReadDirs(p), p.name, p.scope);
-	},
-	"template.save": (p) => {
+	"template.get": async (p) => getTemplate(await resolveTemplateReadDirs(p), p.name, p.scope),
+	"template.save": async (p) => {
 		const dirs = templateDirs(p.workspaceId ? getWorkspace(p.workspaceId).worktreePath : undefined);
-		return saveTemplate(dirs, p.scope, p.name, p.content);
+		const template = saveTemplate(dirs, p.scope, p.name, p.content, { create: p.create === true });
+		if (!p.sessionId) return template;
+		const expect = { command: template.name, path: template.filePath };
+		return { ...template, reload: await reloadAfterSave(p.sessionId, expect) };
 	},
 	"template.delete": (p) => {
 		const dirs = templateDirs(p.workspaceId ? getWorkspace(p.workspaceId).worktreePath : undefined);
@@ -1594,11 +2025,82 @@ export function openReviewForClient(
 	return review.state === undefined || review.state === "open" ? review : null;
 }
 
+/** Git- and review-backed methods keyed by a workspace: a chat without a project is refused at the door, before any git work. */
+const REPOSITORY_ONLY_METHODS: ReadonlySet<WsMethodName> = new Set<WsMethodName>([
+	"git.status",
+	"git.diffFile",
+	"git.listCommits",
+	"workspace.turns",
+	"workspace.diffStats",
+	"workspace.setDiffBase",
+	"change.revert",
+	"change.undo",
+	"pr.preview",
+	"pr.generate",
+	"pr.ready",
+	"pr.merge",
+	"pr.reopen",
+	"pr.open",
+	"review.get",
+	"review.commentAdd",
+	"review.commentUpdate",
+	"review.commentDelete",
+	"review.fileDone",
+	"review.close",
+	"review.sendComment",
+	"review.sendBatch",
+	"todo.review",
+	"todo.startReview",
+	"todo.reviewAll",
+	"todo.requestFix",
+	"spec.graph",
+]);
+
+/** Doors that start or attach a session or a terminal: a chat being deleted, or whose deletion is pending, refuses them. */
+const CHAT_RESOURCE_DOORS: ReadonlySet<WsMethodName> = new Set<WsMethodName>([
+	"chat.continue",
+	"session.create",
+	"session.getMessages",
+	"session.nudge",
+	"session.resources",
+	"backgroundCommand.output",
+	"backgroundCommand.stop",
+	"subagent.stop",
+	"subagent.stopAll",
+	"terminal.reserve",
+	"terminal.attach",
+]);
+
+function paramWorkspaceId(params: unknown, orId: boolean): string | null {
+	if (!params || typeof params !== "object") return null;
+	const { workspaceId, id } = params as { workspaceId?: unknown; id?: unknown };
+	if (typeof workspaceId === "string") return workspaceId;
+	return orId && typeof id === "string" ? id : null;
+}
+
+function refuseRepositoryOnlyForChats(method: WsMethodName, params: unknown): void {
+	if (!REPOSITORY_ONLY_METHODS.has(method)) return;
+	const candidate = paramWorkspaceId(params, true);
+	if (candidate === null) return;
+	let workspace: Workspace;
+	try {
+		workspace = getWorkspace(candidate);
+	} catch {
+		return;
+	}
+	assertNotChatWorkspace(workspace, "asked about git, changes, reviews or pull requests");
+}
+
 export async function handleRequest(
 	method: string,
 	params: unknown,
 	ctx: RequestContext,
 ): Promise<unknown> {
 	if (!isWsMethod(method)) throw new Error(`Unknown method: ${method}`);
+	refuseRepositoryOnlyForChats(method, params);
+	if (CHAT_RESOURCE_DOORS.has(method)) {
+		const workspaceId = paramWorkspaceId(params, false);
+		if (workspaceId !== null) assertChatOpen(workspaceId);
+	}
 	return dispatch(method, params as WsParams<typeof method>, ctx);
 }

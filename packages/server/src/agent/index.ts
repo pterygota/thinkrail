@@ -1,5 +1,6 @@
 export * from "./agentSessionManager";
 export { disableAnthropicExtraUsageWarning, globalProviderWarnings } from "./anthropicExtraUsage";
+export { readCacheWarmingSetting, writeCacheWarmingMode } from "./cacheWarming";
 export {
 	getResourceHistoryPage,
 	getSessionResources,
@@ -10,22 +11,32 @@ export {
 	stopSubagent,
 } from "./chatResources";
 export {
+	CONTINUE_IN_WORKSPACE_TOOL_NAME,
+	type ContinueToolHost,
+	clampHandoffSummary,
+	setContinueToolHost,
+} from "./continueTool";
+export {
 	listCustomEndpoints,
 	probeCustomEndpoint,
 	removeCustomEndpoint,
 	saveCustomEndpoint,
 } from "./customEndpoints";
 export {
+	delegationRootDir,
 	type ReviewSubagentRun,
 	readChildTranscript,
 	refreshSubagentConcurrency,
 	runReviewSubagent,
 	setSubagentConcurrencyResolver,
+	trashWorkspaceDelegation,
 } from "./delegation";
 export {
 	type BundledExtensionFactory,
 	type BundledExtensions,
 	bumpPackageSwitchGeneration,
+	HOST_INLINE_FACTORIES,
+	invalidateSkillCommandCache,
 	listProjectAliasSkillNames,
 	listSkillCatalog,
 	listSkillCommands,
@@ -33,24 +44,31 @@ export {
 	setDisabledExtensionsResolver,
 	setDisabledPackagesResolver,
 	setExtensionSettingsResolver,
+	setSpecsEnabledResolver,
 } from "./extensions";
 export {
 	effectiveMcpServerConfig,
+	HOST_BUILTIN_EXTENSION_NAMES,
+	type McpConfigFile,
 	mcpEntryFingerprint,
 	mcpPolicyOf,
 	readMcpServerLog,
 	removeMcpServerEntry,
+	setUserMcpEntryFields,
 	shareMcpOverrideWithRepo,
 	writeMcpServerEntry,
 } from "./mcp";
 export {
 	listMcpServers,
+	listUserMcpServers,
+	type McpReadContext,
 	mcpOwnershipGuard,
 	readMcpToolOutput,
 	reconcileMcpSessions,
 	reconnectMcpServer,
 	refreshMcpStatus,
 	setMcpStatusPublisher,
+	userMcpContext,
 	watchUserMcpConfig,
 } from "./mcpSessions";
 export {
@@ -63,7 +81,7 @@ export {
 	setMcpLoginPublisher,
 	startMcpProbe,
 } from "./mcpSignIn";
-export { setModelListingPublisher } from "./modelAvailability";
+export { isHiddenProvider, setModelListingPublisher } from "./modelAvailability";
 export {
 	listModelContextSettings,
 	setModelContextWindow,
@@ -74,7 +92,9 @@ export * from "./oneshot";
 export {
 	handlePiSettingsFileChanged,
 	handleProjectPiSettingsChanged,
+	type PiPackagesInstallOutcome,
 	type PiPackagesTarget,
+	piNpmCommand,
 	piPackagesCatalog,
 	piPackagesCheckUpdates,
 	piPackagesInstall,
@@ -85,6 +105,7 @@ export {
 	primeProjectPiSettings,
 	primeUserPiSettings,
 	publishPiPackagesChanged,
+	refreshInstalledExtensions,
 	refreshPiPackages,
 	setPiPackagesPublisher,
 } from "./piPackages";
@@ -102,6 +123,16 @@ export {
 	preparePiRuntimeGeneration,
 	settledAvailableModels,
 } from "./piRuntime";
+export {
+	type ClonePlan,
+	OPEN_PROJECT_TOOL_NAME,
+	type OpenedProject,
+	type OpenProjectOutcome,
+	type OpenProjectParams,
+	type OpenProjectPlan,
+	type ProjectToolsHost,
+	setProjectToolsHost,
+} from "./projectTools";
 export { piTrustsProjectPath, projectTrustSummary } from "./projectTrust";
 export { describeProviderAuth, type ProviderAuthFacts } from "./providerAuth";
 export {
@@ -124,7 +155,8 @@ export {
 	type SkillDecision,
 	type SkillFacts,
 } from "./skillAdmission";
-export { isProjectSkillPath } from "./skillSources";
+export { isProjectSkillPath, mayHoldProjectSkills, PROJECT_SKILL_ROOTS } from "./skillSources";
+export { listSubagentCatalog } from "./subagentCatalog";
 export {
 	SET_TITLE_TOOL_NAME,
 	type SetTitleParams,
@@ -133,3 +165,12 @@ export {
 } from "./titleTool";
 export * from "./toolResponses";
 export * from "./webUiContext";
+export {
+	START_WORKSPACE_TOOL_NAME,
+	type StartedWorkspace,
+	type StartWorkspaceParams,
+	setWorkspaceToolsHost,
+	WORKSPACE_STATUS_TOOL_NAME,
+	type WorkspaceStatusParams,
+	type WorkspaceToolsHost,
+} from "./workspaceTools";

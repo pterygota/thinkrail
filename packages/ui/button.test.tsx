@@ -79,24 +79,18 @@ test("inside a data-row, ghost hover, pressed, focus and selected rise to the el
 	for (const variant of VARIANTS.filter((v) => v !== "ghost")) expect(inRow(variant)).toEqual([]);
 });
 
-test("focus is an offset outline in every variant, never a ring", () => {
+test("focus is the shared focus ring in every variant", () => {
 	for (const variant of VARIANTS) {
 		const c = classOf(render(<Button variant={variant}>x</Button>));
-		expect(c).toEqual(
-			expect.arrayContaining([
-				"focus-visible:outline-2",
-				"focus-visible:outline-offset-2",
-				"focus-visible:outline-primary",
-			]),
-		);
-		expect(c.some((x) => x.includes("ring"))).toBe(false);
+		expect(c).toContain("focus-visible:focus-ring");
+		expect(c.filter((x) => /\b(ring-|outline-(?!none))/.test(x))).toEqual([]);
 	}
 });
 
 test("buttonVariants resolves its own compounds, so a link or rail styled with it matches the component", () => {
 	const ghostIcon = buttonVariants({ variant: "ghost", size: "m", shape: "icon" }).split(" ");
-	expect(ghostIcon).toContain("focus-visible:-outline-offset-2");
-	expect(ghostIcon).not.toContain("focus-visible:outline-offset-2");
+	expect(ghostIcon).toContain("focus-visible:focus-ring-inset");
+	expect(ghostIcon).not.toContain("focus-visible:focus-ring");
 	const warning = buttonVariants({ variant: "ghost", tone: "warning" }).split(" ");
 	expect(warning).toContain("text-feedback-warning");
 	expect(warning).not.toContain("text-text-muted");
@@ -167,6 +161,58 @@ test("selected is a persistent attribute, and an open Radix trigger counts as se
 
 describe("a tooltip still explains a disabled button", () => {
 	const wrapped = (markup: string) => /^<span class="flex"[^>]*><button/.test(markup);
+	const description = (markup: string) => /aria-description="([^"]*)"/.exec(markup)?.[1];
+
+	test("a disabled or loading button names its tooltip as its accessible description", () => {
+		expect(
+			description(
+				render(
+					<Button tooltip="Sign in first" disabled>
+						Open PR
+					</Button>,
+				),
+			),
+		).toBe("Sign in first");
+		expect(
+			description(
+				render(
+					<Button tooltip="Pushing the branch" loading>
+						Open PR
+					</Button>,
+				),
+			),
+		).toBe("Pushing the branch");
+		expect(
+			description(
+				render(<IconButton icon={RiAddLine} label="Add" tooltip="No workspace" disabled />),
+			),
+		).toBe("No workspace");
+	});
+
+	test("no description when enabled, when it repeats the label, or over the caller's own", () => {
+		expect(description(render(<Button tooltip="Sign in first">Open PR</Button>))).toBeUndefined();
+		expect(
+			description(
+				render(
+					<Button tooltip="Open PR" disabled>
+						Open PR
+					</Button>,
+				),
+			),
+		).toBeUndefined();
+		expect(
+			description(render(<IconButton icon={RiAddLine} label="Add" disabled />)),
+		).toBeUndefined();
+		expect(
+			description(
+				render(
+					<Button tooltip="Sign in first" aria-description="Needs GitHub" disabled>
+						Open PR
+					</Button>,
+				),
+			),
+		).toBe("Needs GitHub");
+	});
 
 	test("a disabled IconButton moves its tooltip trigger to the wrapper span", () => {
 		expect(wrapped(render(<IconButton icon={RiAddLine} label="Next page" disabled />))).toBe(true);
@@ -292,10 +338,17 @@ test("the disabled skin follows a disabled fieldset too, but never a loading but
 
 test("a ghost icon-only button draws its focus ring inside its square, so a flush strip never clips it", () => {
 	const ghostIcon = classOf(render(<IconButton icon={RiAddLine} label="Hide" />));
-	expect(ghostIcon).toContain("focus-visible:-outline-offset-2");
-	expect(ghostIcon).not.toContain("focus-visible:outline-offset-2");
+	expect(ghostIcon).toContain("focus-visible:focus-ring-inset");
+	expect(ghostIcon).not.toContain("focus-visible:focus-ring");
 	const outlineIcon = classOf(
 		render(<IconButton variant="outline" icon={RiAddLine} label="Comment" />),
 	);
-	expect(outlineIcon).toContain("focus-visible:outline-offset-2");
+	expect(outlineIcon).toContain("focus-visible:focus-ring");
+	expect(outlineIcon).not.toContain("focus-visible:focus-ring-inset");
+});
+
+test("a caller's aria-busy survives on an enabled button that is not loading", () => {
+	const text = render(<IconButton aria-busy icon={RiAddLine} label="Downloading" />);
+	expect(text).toContain('aria-busy="true"');
+	expect(text).not.toMatch(/ disabled=""/);
 });

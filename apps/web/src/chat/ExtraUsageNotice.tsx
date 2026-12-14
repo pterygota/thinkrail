@@ -10,7 +10,7 @@ import type { ReactNode } from "react";
 import { CLAUDE_USAGE_URL } from "./assistantFailure";
 
 const LINK =
-	"inline-flex items-center gap-2 rounded-sm text-primary underline underline-offset-2 outline-none hover:opacity-80 focus-visible:ring-2 focus-visible:ring-primary";
+	"inline-flex items-center gap-2 rounded-sm text-primary underline underline-offset-2 hover:opacity-80 focus-visible:focus-ring";
 
 export function NoticeLink({ href, children }: { href: string; children: ReactNode }) {
 	return (
@@ -64,7 +64,7 @@ export function ExtraUsageNotice({
 							data-testid="extra-usage-disable"
 							disabled={disabling}
 							onClick={onDisable}
-							className={cn(LINK, "disabled:opacity-50")}
+							className={cn(LINK, "disabled:text-control-disabled-text disabled:hover:opacity-100")}
 						>
 							{t("chat.extraUsage.disable")}
 						</button>

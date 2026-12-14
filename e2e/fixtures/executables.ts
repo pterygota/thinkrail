@@ -1,23 +1,58 @@
 import { chmodSync, existsSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LOGIN_ENV_MARKER } from "@thinkrail/shared/shellEnv";
 
-export function resolveBunExecutable(env: NodeJS.ProcessEnv = process.env): string {
-	const name = process.platform === "win32" ? "bun.exe" : "bun";
-	const executable = (env.PATH ?? "")
+function findOnPath(name: string, env: NodeJS.ProcessEnv): string | undefined {
+	return (env.PATH ?? "")
 		.split(delimiter)
 		.filter(Boolean)
 		.map((directory) => join(directory, name))
 		.find(existsSync);
+}
+
+export function resolveBunExecutable(env: NodeJS.ProcessEnv = process.env): string {
+	const executable = findOnPath(process.platform === "win32" ? "bun.exe" : "bun", env);
 	if (!executable) throw new Error("bun executable not found for the e2e host");
 	return executable;
 }
 
+function executableSuffixes(env: NodeJS.ProcessEnv): string[] {
+	if (process.platform !== "win32") return [""];
+	return ["", ...(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)];
+}
+
+export function executableOnPath(
+	path: string,
+	name: string,
+	env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+	const suffixes = executableSuffixes(env);
+	return path
+		.split(delimiter)
+		.filter(Boolean)
+		.flatMap((directory) => suffixes.map((suffix) => join(directory, name + suffix)))
+		.find(existsSync);
+}
+
+const FAKED_TOOLS = ["pi", "central", "code"];
+
+function windowsSystemPath(env: NodeJS.ProcessEnv): string {
+	const git = findOnPath("git.exe", env);
+	if (!git) throw new Error("git executable not found for the e2e host");
+	const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
+	return [dirname(git), join(systemRoot, "System32"), systemRoot].join(delimiter);
+}
+
 export function hermeticE2ePath(fakeBinDir: string, env: NodeJS.ProcessEnv = process.env): string {
-	const systemPath =
-		env.THINKRAIL_E2E_SYSTEM_PATH || ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
-	return [fakeBinDir, systemPath].join(delimiter);
+	const ambient =
+		process.platform === "win32" ? windowsSystemPath(env) : env.THINKRAIL_E2E_SYSTEM_PATH;
+	if (!ambient) return [fakeBinDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
+	for (const tool of FAKED_TOOLS) {
+		const real = executableOnPath(ambient, tool, env);
+		if (real) throw new Error(`e2e host PATH would expose a real ${tool}: ${real}`);
+	}
+	return [fakeBinDir, ambient].join(delimiter);
 }
 
 export function hermeticE2eShell(fakeBinDir: string): string {

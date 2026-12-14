@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Workspace, WS_CHANNELS } from "@thinkrail/contracts";
@@ -17,6 +17,7 @@ import {
 	reviveTerminalSessions,
 	setTerminalPublisher,
 	setTerminalTabsPublisher,
+	terminalCwds,
 	writeTerminal,
 } from "./terminalManager";
 
@@ -33,9 +34,12 @@ const TERMINAL_CONDITION_TIMEOUT_MS = 15_000;
 const TERMINAL_TEST_TIMEOUT_MS = TERMINAL_CONDITION_TIMEOUT_MS * 3 + 5_000;
 let dataDir: string;
 const savedDataDir = process.env.THINKRAIL_DATA_DIR;
-const savedHistFile = process.env.HISTFILE;
-const savedHistSize = process.env.HISTSIZE;
-const savedZdotdir = process.env.ZDOTDIR;
+const savedShellEnv = Object.fromEntries(
+	["HOME", "ZDOTDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HISTFILE", "HISTSIZE"].map((name) => [
+		name,
+		process.env[name],
+	]),
+);
 
 let pushed: PublishedFrame[] = [];
 const terminalFrameSignals = new Set<() => void>();
@@ -132,10 +136,18 @@ async function exitTerminalWithMarker(
 beforeEach(() => {
 	dataDir = mkdtempSync(join(tmpdir(), "trpi-terminal-test-"));
 	process.env.THINKRAIL_DATA_DIR = dataDir;
-	// Prevent test PTYs from polluting the user's shell history.
-	process.env.HISTFILE = join(dataDir, ".test_history");
-	process.env.HISTSIZE = "0";
-	process.env.ZDOTDIR = dataDir;
+	// Shells find rc files and history via HOME, ZDOTDIR, XDG dirs or an exported HISTFILE; keep all in dataDir.
+	Object.assign(process.env, {
+		HOME: dataDir,
+		ZDOTDIR: dataDir,
+		XDG_CONFIG_HOME: dataDir,
+		XDG_DATA_HOME: dataDir,
+		HISTFILE: join(dataDir, ".test_history"),
+		HISTSIZE: "0",
+	});
+	// Without these stubs zsh-newuser-install swallows the first key and fish 3 builds completions in the background.
+	writeFileSync(join(dataDir, ".zshenv"), "");
+	mkdirSync(join(dataDir, "fish", "generated_completions"), { recursive: true });
 	const worktreePath = join(dataDir, "worktree");
 	mkdirSync(worktreePath);
 	saveWorkspaces([{ id: WS, worktreePath } as Workspace]);
@@ -156,12 +168,10 @@ afterEach(() => {
 	removeTree(dataDir);
 	if (savedDataDir === undefined) delete process.env.THINKRAIL_DATA_DIR;
 	else process.env.THINKRAIL_DATA_DIR = savedDataDir;
-	if (savedHistFile === undefined) delete process.env.HISTFILE;
-	else process.env.HISTFILE = savedHistFile;
-	if (savedHistSize === undefined) delete process.env.HISTSIZE;
-	else process.env.HISTSIZE = savedHistSize;
-	if (savedZdotdir === undefined) delete process.env.ZDOTDIR;
-	else process.env.ZDOTDIR = savedZdotdir;
+	for (const [name, value] of Object.entries(savedShellEnv)) {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
 });
 
 test("a shell spawn failure is actionable and preserves replay for retry", () => {
@@ -365,6 +375,48 @@ test(
 	TERMINAL_TEST_TIMEOUT_MS,
 );
 
+test("an unknown terminal names no working directories", () => {
+	expect(terminalCwds("never-existed", "client-1")).toBeNull();
+});
+
+test(
+	"only the attached client may ask for a terminal's working directories",
+	async () => {
+		const attached = attachTerminal(WS, "tab-cwd-owner", "client-1");
+		expect(terminalCwds(attached.id, "client-1")?.workspaceId).toBe(WS);
+		expect(terminalCwds(attached.id, "client-2")).toBeNull();
+		attachTerminal(WS, "tab-cwd-owner", "client-2");
+		expect(terminalCwds(attached.id, "client-1")).toBeNull();
+		expect(terminalCwds(attached.id, "client-2")?.workspaceId).toBe(WS);
+	},
+	TERMINAL_TEST_TIMEOUT_MS,
+);
+
+const unixTerminalTest = process.platform === "win32" ? test.skip : test;
+
+unixTerminalTest(
+	"a terminal names the directory its shell moved to, with its workspace",
+	async () => {
+		const sub = join(dataDir, "worktree", "sub");
+		mkdirSync(sub);
+		const attached = attachTerminal(WS, "tab-a", "client-1");
+		await waitForTerminalOutput(attached.id);
+		writeTerminal(attached.id, "cd sub && printf 'TR_%s\\n' MOVED\r", "client-1");
+		await waitForTerminalOutput(attached.id, "TR_MOVED");
+		const expected = realpathSync(sub);
+		const terminal = terminalCwds(attached.id, "client-1");
+		expect(terminal?.workspaceId).toBe(WS);
+		const deadline = Date.now() + TERMINAL_CONDITION_TIMEOUT_MS;
+		let cwds = (await terminal?.cwds()) ?? [];
+		while (!cwds.includes(expected) && Date.now() < deadline) {
+			await Bun.sleep(100);
+			cwds = (await terminal?.cwds()) ?? [];
+		}
+		expect(cwds[0]).toBe(expected);
+	},
+	TERMINAL_TEST_TIMEOUT_MS,
+);
+
 test("closing an unknown tab is not an error and not busy", () => {
 	expect(closeTerminalTab(WS, "never-existed")).toEqual({ closed: false, busy: false });
 });
@@ -454,6 +506,26 @@ test(
 		attachTerminal(WS, "tab-a", "client-1");
 		expect(writeTerminal(attached.id, "printf 'TR_%s\\n' RECLAIMED\r", "client-1")).toBe(WS);
 		await waitForTerminalOutput(attached.id, "TR_RECLAIMED");
+	},
+	TERMINAL_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a write the host's admit guard refuses never reaches the shell",
+	async () => {
+		const attached = attachTerminal(WS, "tab-a", "client-1");
+		await waitForTerminalOutput(attached.id);
+		const refuse = (workspaceId: string) => {
+			throw new Error(`refused ${workspaceId}`);
+		};
+		expect(() =>
+			writeTerminal(attached.id, "printf 'TR_%s\\n' REFUSED\r", "client-1", refuse),
+		).toThrow(`refused ${WS}`);
+		expect(writeTerminal(attached.id, "printf 'TR_%s\\n' ADMITTED\r", "client-1", () => {})).toBe(
+			WS,
+		);
+		await waitForTerminalOutput(attached.id, "TR_ADMITTED");
+		expect(terminalOutput(attached.id)).not.toContain("REFUSED");
 	},
 	TERMINAL_TEST_TIMEOUT_MS,
 );

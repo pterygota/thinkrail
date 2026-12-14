@@ -1,10 +1,27 @@
-import { expect, test } from "bun:test";
-import { WORKSPACE_RENAME_PROTOCOL_VERSION, type Workspace } from "@thinkrail/contracts";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import {
+	type Project,
+	SETTLED_REMOVAL_TIMEOUT_MS,
+	SLOW_GIT_TIMEOUT_MS,
+	WORKSPACE_RENAME_PROTOCOL_VERSION,
+	WORKSPACE_SETTLE_PROTOCOL_VERSION,
+	type Workspace,
+} from "@thinkrail/contracts";
+import { useAppStore } from "../store";
+import { RequestError, RequestTimeoutError } from "../transport";
+import * as wireTransport from "../transport/wireTransport";
 import {
 	canRenameWorkspace,
+	canSettleWorkspace,
 	createRenameController,
+	moveProject,
+	removeSettledWorkspaces,
 	workspaceRenameValue,
 } from "./workspaceActions";
+
+let restoreTransport: () => void = () => {};
+
+afterEach(() => restoreTransport());
 
 const managed: Workspace = {
 	id: "w1",
@@ -106,4 +123,119 @@ test("reset abandons an open or pending edit so a later capable welcome renames 
 	expect(renamed).toEqual([]);
 	rename.reset();
 	expect(editing).toEqual([true, false]);
+});
+
+test("settling is offered for a worktree only — never the Default workspace or a chat without a project", () => {
+	expect(canSettleWorkspace(WORKSPACE_SETTLE_PROTOCOL_VERSION, managed)).toBe(true);
+	expect(
+		canSettleWorkspace(WORKSPACE_SETTLE_PROTOCOL_VERSION, { ...managed, kind: "default" }),
+	).toBe(false);
+	expect(canSettleWorkspace(WORKSPACE_SETTLE_PROTOCOL_VERSION, { ...managed, kind: "chat" })).toBe(
+		false,
+	);
+	expect(canSettleWorkspace(WORKSPACE_SETTLE_PROTOCOL_VERSION - 1, managed)).toBe(false);
+});
+
+test("a replayed move reply never reopens a project the host's newer snapshot closed", async () => {
+	const project = (id: string, rank: number): Project => ({
+		id,
+		name: id,
+		path: `/projects/${id}`,
+		slug: id,
+		lastOpened: 100,
+		rank,
+	});
+	const moved = project("p1", 300);
+	const target = project("p2", 200);
+	useAppStore.getState().installProjectSnapshot([target], [{ ...moved, closed: true }, target]);
+	const requests: [string, unknown][] = [];
+	const transport = {
+		request: (method: string, params: unknown) => {
+			requests.push([method, params]);
+			return Promise.resolve(moved);
+		},
+	} as unknown as ReturnType<typeof wireTransport.getTransport>;
+	const spy = spyOn(wireTransport, "getTransport").mockReturnValue(transport);
+	restoreTransport = () => spy.mockRestore();
+
+	expect(await moveProject("p1", "p2", "before")).toBe(true);
+
+	expect(requests).toEqual([["project.move", { id: "p1", targetId: "p2", placement: "before" }]]);
+	const state = useAppStore.getState();
+	expect(state.projects.map((candidate) => candidate.id)).toEqual(["p2"]);
+	expect(state.recentProjects.find((candidate) => candidate.id === "p1")?.closed).toBe(true);
+});
+
+function stubSettledRemoval(replies: Record<string, () => Promise<unknown>>) {
+	const requests: unknown[][] = [];
+	const transport = {
+		request: (method: string, params: { id: string }, options: unknown) => {
+			requests.push([method, params, options]);
+			const reply = replies[params.id];
+			if (!reply) throw new Error(`unexpected removal of ${params.id}`);
+			return reply();
+		},
+	} as unknown as ReturnType<typeof wireTransport.getTransport>;
+	const spy = spyOn(wireTransport, "getTransport").mockReturnValue(transport);
+	restoreTransport = () => spy.mockRestore();
+	useAppStore.setState({ toasts: [] });
+	return requests;
+}
+
+const toastLines = () =>
+	useAppStore.getState().toasts.map(({ variant, message }) => [variant, message]);
+
+test("each settled removal waits out the host's checks and three slow git steps", async () => {
+	expect(SETTLED_REMOVAL_TIMEOUT_MS).toBeGreaterThan(3 * SLOW_GIT_TIMEOUT_MS);
+	const requests = stubSettledRemoval({ w1: () => Promise.resolve({ removed: true }) });
+
+	await removeSettledWorkspaces([{ id: "w1", lastActiveAt: 5 }]);
+
+	expect(requests).toEqual([
+		[
+			"workspace.removeSettled",
+			{ id: "w1", lastActiveAt: 5 },
+			{ timeoutMs: SETTLED_REMOVAL_TIMEOUT_MS },
+		],
+	]);
+	expect(toastLines()).toEqual([["success", "Removed 1 settled workspace"]]);
+});
+
+test("a timed-out removal is reported as unconfirmed, never as kept", async () => {
+	stubSettledRemoval({
+		removed: () => Promise.resolve({ removed: true }),
+		refused: () => Promise.resolve({ removed: false, reason: "unsafe" }),
+		rejected: () => Promise.reject(new RequestError("WORKSPACE_REMOVING", "removing")),
+		slow: () => Promise.reject(new RequestTimeoutError("timed out")),
+	});
+
+	const counts = await removeSettledWorkspaces([
+		{ id: "removed" },
+		{ id: "refused" },
+		{ id: "rejected" },
+		{ id: "slow" },
+	]);
+
+	expect(counts).toEqual({ removed: 1, kept: 2, unconfirmed: 1 });
+	expect(toastLines()).toEqual([
+		["success", "Removed 1 settled workspace"],
+		["warning", "Kept 2 workspaces that changed or have unsaved work"],
+		["info", "Couldn't confirm the removal of 1 workspace. Check the Settled shelf."],
+	]);
+});
+
+test("removals that all timed out raise only the neutral notice", async () => {
+	stubSettledRemoval({
+		a: () => Promise.reject(new RequestTimeoutError("timed out")),
+		b: () => Promise.reject(new RequestTimeoutError("timed out")),
+	});
+
+	expect(await removeSettledWorkspaces([{ id: "a" }, { id: "b" }])).toEqual({
+		removed: 0,
+		kept: 0,
+		unconfirmed: 2,
+	});
+	expect(toastLines()).toEqual([
+		["info", "Couldn't confirm the removal of 2 workspaces. Check the Settled shelf."],
+	]);
 });

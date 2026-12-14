@@ -1,55 +1,90 @@
 import {
 	type PromptHit,
 	type QueueLane,
-	type ResourceKind,
 	type SessionQueueContent,
-	type SubagentResourceSummary,
 	sameModel,
 	type TemplateInfo,
 	type ThinkingLevel,
+	withAttachedFiles,
 } from "@thinkrail/contracts";
 import { t as translate, useT } from "@thinkrail/locales/react";
-import { Button } from "@thinkrail/ui/button";
+import { focusAndReveal } from "@thinkrail/ui/focus";
+import { cn } from "@thinkrail/ui/utils";
 import {
-	Dialog,
-	DialogContent,
-	DialogDescription,
-	DialogFooter,
-	DialogTitle,
-} from "@thinkrail/ui/dialog";
-import { useCallback, useEffect, useInsertionEffect, useMemo, useRef, useState } from "react";
+	useCallback,
+	useEffect,
+	useInsertionEffect,
+	useLayoutEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useNow } from "@/components/useNow";
-import { type ParsedTemplate, templateToSlashCommand, useTemplateCommandPicker } from "@/prompt";
+import type { ChatAction } from "@/lib";
+import {
+	type ParsedTemplate,
+	slashArgument,
+	templateToSlashCommand,
+	useTemplateCommandPicker,
+} from "@/prompt";
 import {
 	EMPTY_RUNTIME,
+	isChatWorkspace,
+	type PromptFile,
 	SettingsSection,
 	selectCanRenameChat,
 	selectCatalogModel,
-	selectCompactionTurnIds,
+	selectChatPersisted,
+	selectComposerFocusRequested,
 	selectPickerModels,
+	selectQuestionMayClaimFocus,
 	selectSkillsStale,
 	selectSupportsMcp,
+	selectSupportsServerFallbackRepair,
 	selectWorkspaceById,
 	toast,
 	useAppStore,
 	workspaceName,
 } from "@/store";
-import { errorText, getTransport, watchMcpWorkspace } from "@/transport";
+import {
+	attachmentFailureText,
+	errorText,
+	getTransport,
+	hostUrl,
+	supportsChatAttachments,
+	uploadPromptFiles,
+	wsErrorCode,
+} from "@/transport";
+import { withRestoredDraft } from "./attachments";
 import type { ResultTarget } from "./ChatActions";
 import { ChatHeader } from "./ChatHeader";
+import { ChatMediaContext } from "./ChatImage";
+import {
+	type ChatResourcesCardData,
+	DockedResourcesCard,
+	FloatingResourcesCard,
+	useResourcesCard,
+} from "./ChatResourcesCard";
 import ChatTranscript, { type ChatTranscriptHandle } from "./ChatTranscript";
 import {
 	Composer,
 	type ComposerHandle,
 	type ComposerSubmitDisposition,
+	type ComposerUpload,
 	type MentionCandidate,
 	type SubmitBehavior,
 } from "./Composer";
+import { chatHeaderItems } from "./chatHeaderItems";
+import { compactChat } from "./compaction";
+import { deriveComposerSuggestions } from "./composerSuggestions";
 import { ExtraUsageNotice } from "./ExtraUsageNotice";
-import { mentionLookup } from "./fileTargets";
+import { mentionLookup, type OpenChatFile } from "./fileTargets";
 import { HistoryOverlay } from "./HistoryOverlay";
-import { parseModelRef, RunModelLabel } from "./ModelEffortLabel";
+import { IslandBubbles } from "./IslandBubbles";
+import { awaitingToolCallIdOf } from "./interactionState";
+import { ActivityPreview } from "./LiveActivity";
+import { parseModelRef } from "./ModelEffortLabel";
 import type { ModelSelection } from "./ModelEffortPicker";
 import {
 	compactSubmissionError,
@@ -57,49 +92,91 @@ import {
 	parseNativeChatCommand,
 	prepareNameChatCommand,
 } from "./nativeCommands";
-import { QueueStrip } from "./QueueStrip";
+import type { PromptImagesOwner } from "./promptImages";
+import { isPullRequestArgumentComplete } from "./pullRequestArguments";
+import { usePullRequestCompletion } from "./pullRequestCompletion";
+import { RepeatHintSlot } from "./RepeatHintSlot";
 import { deriveRecentPrompts } from "./recentPrompts";
-import {
-	CommandLogView,
-	newestResourceId,
-	ResourcesAttention,
-	ResourcesButton,
-	ResourcesDock,
-	ResourcesInspector,
-} from "./resources";
+import { openResourceTab } from "./resourceTabs";
 import { SkillsDialog } from "./SkillsDialog";
-import { SubagentTranscriptDialog, SubagentTranscriptPane } from "./SubagentTranscriptDialog";
+import { SuggestionChips, type SuggestionShortcut } from "./SuggestionChips";
 import { TemplateEditorDialog } from "./TemplateEditorDialog";
-import { useChatResources, useCommandLog } from "./useChatResources";
-import { inspectedResult, resultTargetKey, useFreshResults } from "./useFreshResults";
+import { useToolRegistry } from "./toolRegistry";
+import { useChatResources } from "./useChatResources";
+import { useLiveActivity, useRoundOutcome } from "./useLiveActivity";
 import { useModelCatalog } from "./useModelCatalog";
 import { useModelPreferences } from "./useModelPreferences";
+import type { SentPrompt } from "./useRepeatHint";
 import { useSessionStats } from "./useSessionStats";
 import "./tools/register";
 import type { ChatAttachment } from "./types";
 import { useHistorySearch } from "./useHistorySearch";
 
 const TRY_AGAIN_PROMPT = "Try again.";
-const NOTHING_EXPANDED: Partial<Record<ResourceKind, boolean>> = {};
 
-function renderSubagentModel({ model, thinkingLevel }: SubagentResourceSummary) {
-	return <RunModelLabel model={model} thinkingLevel={thinkingLevel} />;
+const FOCUS_CLAIM = "[data-focus-claim]";
+
+const NO_CHAT_ACTIONS: readonly ChatAction[] = [];
+const NO_KEYS: readonly string[] = [];
+
+function finishedAt({
+	finishedCommands,
+	finishedSubagents,
+}: {
+	finishedCommands: readonly { finishedAt?: number }[];
+	finishedSubagents: readonly { finishedAt?: number }[];
+}): number[] {
+	return [...finishedCommands, ...finishedSubagents].flatMap((resource) =>
+		resource.finishedAt === undefined ? [] : [resource.finishedAt],
+	);
 }
 
 export default function ChatView({
 	sessionId,
 	workspaceId,
 	onOpenFile,
+	landingChord,
+	suggestionShortcuts,
+	composerKeys = NO_KEYS,
+	chatActions = NO_CHAT_ACTIONS,
 }: {
 	sessionId: string;
 	workspaceId: string;
-	onOpenFile?: ((path: string) => void) | undefined;
+	onOpenFile?: OpenChatFile | undefined;
+	landingChord: string;
+	suggestionShortcuts: readonly SuggestionShortcut[];
+	composerKeys?: readonly string[];
+	chatActions?: readonly ChatAction[];
 }) {
 	const t = useT();
 	const sessionExists = useAppStore((s) => s.sessions[sessionId] !== undefined);
 	const isStreaming = useAppStore((s) => s.sessions[sessionId]?.isStreaming ?? false);
+	const awaitingResponse = useAppStore(
+		(s) => awaitingToolCallIdOf(s.sessions[sessionId]?.hostState ?? null) != null,
+	);
 	const draft = useAppStore((s) => s.sessions[sessionId]?.draft ?? "");
+	const composerCollapse = useAppStore((s) => s.composerCollapse);
+	const composerEdit = useAppStore((s) => s.sessions[sessionId]?.composerEdit ?? null);
+	const imageDraft = useAppStore(
+		(s) => s.sessions[sessionId]?.promptImages ?? EMPTY_RUNTIME.promptImages,
+	);
+	const acceptsFiles = useAppStore((s) => supportsChatAttachments(s.protocolVersion));
+	const imageOwner = useMemo<PromptImagesOwner>(
+		() => ({
+			state: imageDraft,
+			read: () =>
+				useAppStore.getState().sessions[sessionId]?.promptImages ?? EMPTY_RUNTIME.promptImages,
+			update: (change) => useAppStore.getState().updateChatPromptImages(sessionId, change),
+		}),
+		[imageDraft, sessionId],
+	);
 	const queue = useAppStore((s) => s.sessions[sessionId]?.queue ?? EMPTY_RUNTIME.queue);
+	const toolRegistry = useToolRegistry();
+	const suggestions = useAppStore(
+		useShallow((s) =>
+			deriveComposerSuggestions(s.sessions[sessionId], s.disabledExtensions, toolRegistry),
+		),
+	);
 	const sessionModel = useAppStore((s) => s.sessions[sessionId]?.model ?? null);
 	const thinkingLevel = useAppStore(
 		(s) => s.sessions[sessionId]?.thinkingLevel ?? EMPTY_RUNTIME.thinkingLevel,
@@ -126,7 +203,10 @@ export default function ChatView({
 	const connectionGeneration = useAppStore((s) => s.connectionGeneration);
 	const canRenameChat = useAppStore(selectCanRenameChat);
 	const supportsMcp = useAppStore(selectSupportsMcp);
+	const supportsFallbackRepair = useAppStore(selectSupportsServerFallbackRepair);
 	const composerGrowthLimit = useAppStore((state) => state.composerGrowthLimit);
+	const questionPanelHeight = useAppStore((state) => state.questionPanelHeight);
+	const [dockTarget, setDockTarget] = useState<HTMLDivElement | null>(null);
 	const chatLineWidth = useAppStore((state) => state.chatLineWidth);
 	const chatLineWidthBounded = useAppStore((state) => state.chatLineWidthBounded);
 	const chatMessageOrder = useAppStore((state) => state.chatMessageOrder);
@@ -151,8 +231,25 @@ export default function ChatView({
 				.flat()
 				.find((w) => w.id === workspaceId)?.projectId,
 	);
+	const repositoryProjectId = useAppStore((s) => {
+		const workspace = selectWorkspaceById(s, workspaceId);
+		return workspace && !isChatWorkspace(workspace) ? workspace.projectId : null;
+	});
 	const [skillsOpen, setSkillsOpen] = useState(false);
 	const skillsStale = useAppStore((s) => selectSkillsStale(s, workspaceId, sessionId));
+	const persisted = useAppStore((s) => selectChatPersisted(s, workspaceId, sessionId));
+	const headerLinks = useMemo(
+		() =>
+			persisted
+				? chatActions.map(({ id, label, run, badge }) => ({
+						id,
+						label,
+						onOpen: () => run({ workspaceId, sessionId }),
+						badge,
+					}))
+				: [],
+		[chatActions, persisted, sessionId, workspaceId],
+	);
 	const workspaceRoot = useAppStore(
 		(s) => selectWorkspaceById(s, workspaceId)?.worktreePath ?? undefined,
 	);
@@ -166,7 +263,9 @@ export default function ChatView({
 	}, [t, workspaces]);
 
 	const currentModel = selectCatalogModel(models, sessionModel) ?? sessionModel;
-	const refreshStats = useSessionStats({
+	const liveActivity = useLiveActivity(sessionId);
+	const roundOutcome = useRoundOutcome(workspaceId, sessionId, workspaceRoot);
+	useSessionStats({
 		sessionId,
 		statsRefreshTick,
 		syncedConnectionGeneration,
@@ -181,137 +280,29 @@ export default function ChatView({
 	const [templates, setTemplates] = useState<TemplateInfo[]>([]);
 	const [templatesEmpty, setTemplatesEmpty] = useState(false);
 	const [saveAsTemplateHit, setSaveAsTemplateHit] = useState<PromptHit | null>(null);
-	const [transcriptSelection, setTranscriptSelection] = useState<{
-		workspaceId: string;
-		sessionId: string;
-		childSessionId: string;
-	} | null>(null);
-	const transcriptChildId =
-		transcriptSelection?.workspaceId === workspaceId && transcriptSelection.sessionId === sessionId
-			? transcriptSelection.childSessionId
-			: null;
-	const setTranscriptChildId = useCallback(
-		(childSessionId: string | null) =>
-			setTranscriptSelection(childSessionId ? { workspaceId, sessionId, childSessionId } : null),
+	const openSubagentTranscript = useCallback(
+		(childSessionId: string, roleName?: string) =>
+			openResourceTab(
+				workspaceId,
+				{ sessionId, resource: "subagent", resourceId: childSessionId, name: roleName },
+				"preview",
+			),
 		[workspaceId, sessionId],
 	);
 	const composerRef = useRef<ComposerHandle>(null);
 	const transcriptRef = useRef<ChatTranscriptHandle>(null);
 	const resources = useChatResources(workspaceId, sessionId);
-	const freshResults = useFreshResults(
+	const resourcesCard = useResourcesCard({
 		workspaceId,
 		sessionId,
-		resources.groups.recentFinished,
-		resources.visible && resources.authoritative,
+		available: resources.visible,
+		attention: resources.groups.activeCount > 0 || resources.groups.mcpAttentionCount > 0,
+	});
+	const openResources = useCallback(
+		() => useAppStore.getState().requestToolView(workspaceId, "resources"),
+		[workspaceId],
 	);
-	const freshIds = new Set([
-		...freshResults.commands.map((command) => command.id),
-		...freshResults.subagents.map((child) => child.childSessionId),
-	]);
-	const resourcesTrigger = useRef<HTMLButtonElement>(null);
-	const [stopAllOpen, setStopAllOpen] = useState(false);
-	const [inspector, setInspector] = useState<{
-		workspaceId: string;
-		sessionId: string;
-		open: boolean;
-		selectedId: string | null;
-		expanded: Partial<Record<ResourceKind, boolean>>;
-	} | null>(null);
-	const inspectorOpen =
-		inspector?.workspaceId === workspaceId && inspector.sessionId === sessionId && inspector.open;
-	const inspectorSelectedId =
-		inspector?.workspaceId === workspaceId && inspector.sessionId === sessionId
-			? inspector.selectedId
-			: null;
-	const inspectorExpanded =
-		inspector?.workspaceId === workspaceId && inspector.sessionId === sessionId
-			? inspector.expanded
-			: NOTHING_EXPANDED;
-	const openInspector = useCallback(
-		(selectedId?: string) =>
-			setInspector((previous) => ({
-				workspaceId,
-				sessionId,
-				open: true,
-				selectedId:
-					selectedId ??
-					(previous?.workspaceId === workspaceId && previous.sessionId === sessionId
-						? previous.selectedId
-						: null),
-				expanded: NOTHING_EXPANDED,
-			})),
-		[workspaceId, sessionId],
-	);
-	const setFinishedExpanded = useCallback(
-		(kind: ResourceKind, expanded: boolean) =>
-			setInspector((previous) =>
-				previous?.workspaceId === workspaceId && previous.sessionId === sessionId
-					? { ...previous, expanded: { ...previous.expanded, [kind]: expanded } }
-					: previous,
-			),
-		[workspaceId, sessionId],
-	);
-	const openFinished = () =>
-		openInspector(
-			newestResourceId(freshResults.commands, freshResults.subagents) ??
-				newestResourceId(resources.groups.finishedCommands, resources.groups.finishedSubagents) ??
-				undefined,
-		);
-	const setInspectorOpen = useCallback(
-		(open: boolean) => {
-			if (open) openInspector();
-			else setInspector((previous) => (previous ? { ...previous, open: false } : previous));
-		},
-		[openInspector],
-	);
-	const selectResource = useCallback(
-		(selectedId: string) =>
-			setInspector((previous) =>
-				previous?.workspaceId === workspaceId && previous.sessionId === sessionId
-					? { ...previous, selectedId }
-					: { workspaceId, sessionId, open: true, selectedId, expanded: NOTHING_EXPANDED },
-			),
-		[workspaceId, sessionId],
-	);
-	const selectedCommandId =
-		inspectorOpen &&
-		inspectorSelectedId &&
-		[...resources.groups.commands, ...resources.groups.finishedCommands].some(
-			(command) => command.id === inspectorSelectedId,
-		)
-			? inspectorSelectedId
-			: null;
-	const selectedSubagentId =
-		inspectorOpen &&
-		inspectorSelectedId &&
-		[...resources.groups.subagents, ...resources.groups.finishedSubagents].some(
-			(child) => child.childSessionId === inspectorSelectedId,
-		)
-			? inspectorSelectedId
-			: null;
-	const commandLog = useCommandLog(workspaceId, sessionId, selectedCommandId);
-	const markResultSeen = freshResults.markSeen;
-	const inspected = inspectedResult(resources.groups, selectedCommandId, selectedSubagentId);
-	const inspectedKey = inspected ? resultTargetKey(inspected) : null;
-	useEffect(() => {
-		if (inspected) markResultSeen(inspected);
-	}, [inspectedKey, markResultSeen]);
 	const now = useNow();
-	const returnToResources = (event: Event) => {
-		event.preventDefault();
-		if (resourcesTrigger.current) resourcesTrigger.current.focus();
-		else composerRef.current?.refocus();
-	};
-	useEffect(() => {
-		if (!resources.knownUnsupported) return;
-		setInspector(null);
-		setStopAllOpen(false);
-	}, [resources.knownUnsupported]);
-	const watchesMcp = inspectorOpen && !!resources.groups.mcpServers?.length;
-	useEffect(
-		() => (watchesMcp && connectionGeneration > 0 ? watchMcpWorkspace(workspaceId) : undefined),
-		[watchesMcp, workspaceId, connectionGeneration],
-	);
 	const openMcpSettings = useCallback(
 		() => useAppStore.getState().openSettings(SettingsSection.Mcp),
 		[],
@@ -332,42 +323,92 @@ export default function ChatView({
 
 	const resultOpener = useMemo(() => {
 		const { commands, finishedCommands, subagents, finishedSubagents } = resources.groups;
-		const commandIds = new Set(
-			resources.visible ? [...commands, ...finishedCommands].map((command) => command.id) : [],
-		);
-		const subagentIds = new Set(
+		const commandNames = new Map(
 			resources.visible
-				? [...subagents, ...finishedSubagents].map((child) => child.childSessionId)
+				? [...commands, ...finishedCommands].map((command) => [command.id, command.name])
+				: [],
+		);
+		const subagentRoles = new Map(
+			resources.visible
+				? [...subagents, ...finishedSubagents].map((child) => [
+						child.childSessionId,
+						child.roleName,
+					])
 				: [],
 		);
 		return (target: ResultTarget): (() => void) | undefined => {
-			if (target.kind === "command")
-				return commandIds.has(target.id) ? () => openInspector(target.id) : undefined;
+			if (target.kind === "command") {
+				const name = commandNames.get(target.id);
+				return name === undefined
+					? undefined
+					: () =>
+							openResourceTab(
+								workspaceId,
+								{ sessionId, resource: "command", resourceId: target.id, name },
+								"preview",
+							);
+			}
 			const { childSessionId } = target;
-			return subagentIds.has(childSessionId)
-				? () => openInspector(childSessionId)
-				: () => setTranscriptChildId(childSessionId);
+			return () => openSubagentTranscript(childSessionId, subagentRoles.get(childSessionId));
 		};
-	}, [resources.visible, resources.groups, openInspector, setTranscriptChildId]);
+	}, [resources.visible, resources.groups, workspaceId, sessionId, openSubagentTranscript]);
 
-	const stillRunning = useMemo(
-		() =>
-			resources.visible && resources.authoritative && resources.groups.activeCount > 0
-				? { count: resources.groups.activeCount, onOpen: () => openInspector() }
-				: undefined,
-		[resources.visible, resources.authoritative, resources.groups.activeCount, openInspector],
-	);
+	const stillRunning =
+		resources.visible && resources.authoritative && resources.groups.activeCount > 0
+			? {
+					count: resources.groups.activeCount,
+					onOpen: (opener: HTMLElement) =>
+						resourcesCard.open(
+							resources.groups.subagents.length > 0 ? "subagent" : "command",
+							opener,
+						),
+				}
+			: undefined;
+	const resourcesCardData: ChatResourcesCardData = {
+		commands: resources.groups.commands,
+		subagents: resources.groups.subagents,
+		mcpServers: resources.groups.mcpServers,
+		now,
+		authoritative: resources.authoritative,
+		staleness: resources.staleness,
+		actions: resources.actions,
+		onOpenMcpSettings: openMcpSettings,
+		onStopCommand: resources.stopCommand,
+		onStopSubagent: resources.stopSubagent,
+	};
 
+	const resourcesActive = resources.authoritative
+		? resources.groups.activeCount + resources.groups.mcpActiveCount
+		: null;
+	const headerMenuData = resources.visible
+		? { "data-resources-active": resourcesActive === null ? "unknown" : String(resourcesActive) }
+		: undefined;
+	const headerItems = chatHeaderItems(t, {
+		resources: resources.visible
+			? {
+					activeCount: resourcesActive,
+					working: resources.authoritative && resources.groups.activeCount > 0,
+					mcpAttention: resources.groups.mcpAttentionCount,
+					onOpen: openResources,
+					onOpenMcpSettings: openMcpSettings,
+				}
+			: null,
+		skills: projectId ? { stale: skillsStale, onOpen: () => setSkillsOpen(true) } : null,
+	});
+
+	const [chatRoot, setChatRoot] = useState<HTMLDivElement | null>(null);
 	const chatViewRef = useCallback(
 		(element: HTMLDivElement | null) => {
+			setChatRoot(element);
 			if (element) {
 				element.style.setProperty(
 					"--chat-transcript-width",
 					`calc(${chatLineWidth}ch + 2 * var(--chat-gutter))`,
 				);
+				element.style.setProperty("--question-panel-height", String(questionPanelHeight));
 			}
 		},
-		[chatLineWidth],
+		[chatLineWidth, questionPanelHeight],
 	);
 
 	const {
@@ -386,12 +427,15 @@ export default function ChatView({
 		return () => useAppStore.getState().setChatObscured(sessionId, false);
 	}, [historyState.open, sessionId]);
 
-	useEffect(() => {
+	const refreshCommands = useCallback(() => {
 		getTransport()
 			.request("session.getCommands", { sessionId })
 			.then((c) => useAppStore.getState().setCommands(sessionId, c))
 			.catch(() => {});
 	}, [sessionId]);
+	useEffect(() => refreshCommands(), [refreshCommands]);
+	const [lastSent, setLastSent] = useState<SentPrompt | null>(null);
+	const repeatLocation = useMemo(() => ({ sessionId, workspaceId }), [sessionId, workspaceId]);
 
 	useEffect(() => {
 		if (!slashActive) return;
@@ -408,6 +452,15 @@ export default function ChatView({
 			cancelled = true;
 		};
 	}, [slashActive, workspaceId]);
+
+	const prArgument = slashArgument(draft, commands);
+	const pullRequests = usePullRequestCompletion(
+		repositoryProjectId,
+		prArgument?.command.argumentCompletion === "pull-request" &&
+			!isPullRequestArgumentComplete(prArgument.query)
+			? prArgument.query
+			: null,
+	);
 
 	const mergedCommands = useMemo(
 		() =>
@@ -507,7 +560,7 @@ export default function ChatView({
 		const superseded = () => selection !== pairSelection.current;
 		useAppStore.getState().setCurrentModel(sessionId, model);
 		if (level) useAppStore.getState().setThinkingLevel(sessionId, level);
-		getTransport()
+		void getTransport()
 			.request("session.setModel", { sessionId, model })
 			.then(
 				() => (level && !superseded() ? requestLevel(level, previous.level) : undefined),
@@ -524,14 +577,14 @@ export default function ChatView({
 					);
 				},
 			)
-			.then(() => refreshStats());
+			.then(() => useAppStore.getState().invalidateSessionStats(sessionId));
 	};
+
+	const readDraft = () => useAppStore.getState().sessions[sessionId]?.draft ?? "";
 
 	const restoreTextToDraft = (text: string) => {
 		if (!text.trim()) return;
-		const current = useAppStore.getState().sessions[sessionId]?.draft ?? "";
-		const combined = [text, current].filter((t) => t.trim()).join("\n\n");
-		useAppStore.getState().setChatDraft(sessionId, combined);
+		useAppStore.getState().setChatDraft(sessionId, withRestoredDraft(text, readDraft()));
 		composerRef.current?.refocus();
 	};
 
@@ -555,21 +608,10 @@ export default function ChatView({
 		restoreQueueContentToDraft(content);
 	};
 
-	const performCompact = (instructions?: string) => {
-		const observedTurnIds = selectCompactionTurnIds(useAppStore.getState(), sessionId);
-		void drainQueueToDraft()
-			.then(() =>
-				getTransport().request("session.compact", {
-					sessionId,
-					...(instructions ? { instructions } : {}),
-				}),
-			)
-			.catch((err) =>
-				useAppStore
-					.getState()
-					.appendCompactionFailureUnlessObserved(sessionId, observedTurnIds, errorText(err)),
-			);
-	};
+	const openContext = () => useAppStore.getState().requestToolView(workspaceId, "context");
+
+	const performCompact = (instructions?: string) =>
+		compactChat(sessionId, { instructions, prepare: drainQueueToDraft });
 
 	const performRename = (title: string) => {
 		void getTransport()
@@ -583,7 +625,6 @@ export default function ChatView({
 		behavior: Exclude<SubmitBehavior, "interrupt">,
 	) => {
 		const queued = behavior !== "send";
-		freshResults.markAllSeen();
 		if (!queued && (text || attachments.length > 0)) {
 			transcriptRef.current?.armImmediateTurn();
 			useAppStore.getState().appendUserMessage(sessionId, text, attachments);
@@ -599,40 +640,25 @@ export default function ChatView({
 		getTransport()
 			.request(method, params)
 			.catch((err) => {
-				useAppStore.getState().appendErrorTurn(sessionId, errorText(err));
-				if (queued) restoreTextToDraft(text);
-				else {
+				const code = wsErrorCode(err);
+				const removing = code === "WORKSPACE_REMOVING";
+				useAppStore
+					.getState()
+					.appendErrorTurn(
+						sessionId,
+						removing ? translate("chat.view.workspaceRemoving") : errorText(err),
+					);
+				const unsent = removing || code === "FRAME_TOO_LARGE";
+				if (queued || unsent) restoreTextToDraft(text);
+				if (unsent) composerRef.current?.restoreAttachments(attachments);
+				if (!queued) {
 					const streaming = useAppStore.getState().sessions[sessionId]?.isStreaming ?? false;
 					transcriptRef.current?.cancelImmediateTurn(streaming);
 				}
 			});
 	};
 
-	const onSubmit = (
-		text: string,
-		attachments: ChatAttachment[],
-		behavior: SubmitBehavior,
-	): ComposerSubmitDisposition => {
-		const nativeCommand = parseNativeChatCommand(text, canRenameChat);
-		if (nativeCommand?.kind === "compact") {
-			const submissionError = compactSubmissionError(
-				attachments.length > 0,
-				queue.hasImages === true,
-			);
-			if (submissionError) return { accepted: false, reason: submissionError };
-			performCompact(nativeCommand.instructions);
-			return { accepted: true };
-		}
-		if (nativeCommand?.kind === "name") {
-			const prepared = prepareNameChatCommand(nativeCommand.title, attachments.length > 0);
-			if ("reason" in prepared) return { accepted: false, reason: prepared.reason };
-			performRename(prepared.title);
-			return { accepted: true };
-		}
-		if (behavior !== "interrupt") {
-			performSend(text, attachments, behavior);
-			return { accepted: true };
-		}
+	const abortThenSend = (text: string, attachments: ChatAttachment[]) => {
 		getTransport()
 			.request("session.abort", { sessionId })
 			.then(() => performSend(text, attachments, "send"))
@@ -640,6 +666,68 @@ export default function ChatView({
 				useAppStore.getState().appendErrorTurn(sessionId, errorText(err));
 				restoreTextToDraft(text);
 			});
+	};
+
+	const sendWithFiles = (
+		text: string,
+		attachments: ChatAttachment[],
+		behavior: SubmitBehavior,
+		files: PromptFile[],
+		upload: ComposerUpload,
+	): Promise<ComposerSubmitDisposition> =>
+		uploadPromptFiles(workspaceId, files, upload).then(
+			(paths): ComposerSubmitDisposition => {
+				const full = withAttachedFiles(text, paths);
+				if (behavior === "interrupt") abortThenSend(full, attachments);
+				else performSend(full, attachments, behavior);
+				return { accepted: true };
+			},
+			(error: unknown): ComposerSubmitDisposition => ({
+				accepted: false,
+				reason: attachmentFailureText(error),
+			}),
+		);
+
+	const onSubmit = (
+		text: string,
+		attachments: ChatAttachment[],
+		behavior: SubmitBehavior,
+		files: PromptFile[],
+		upload: ComposerUpload,
+	): ComposerSubmitDisposition | Promise<ComposerSubmitDisposition> => {
+		const nativeCommand = parseNativeChatCommand(text, canRenameChat);
+		if (nativeCommand?.kind === "compact") {
+			const submissionError = compactSubmissionError(
+				attachments.length > 0,
+				queue.hasImages === true,
+				files.length > 0,
+			);
+			if (submissionError) return { accepted: false, reason: submissionError };
+			performCompact(nativeCommand.instructions);
+			return { accepted: true };
+		}
+		if (nativeCommand?.kind === "name") {
+			const prepared = prepareNameChatCommand(
+				nativeCommand.title,
+				attachments.length > 0,
+				files.length > 0,
+			);
+			if ("reason" in prepared) return { accepted: false, reason: prepared.reason };
+			performRename(prepared.title);
+			return { accepted: true };
+		}
+		const noteSent = () => setLastSent((previous) => ({ text, seq: (previous?.seq ?? 0) + 1 }));
+		if (files.length > 0)
+			return sendWithFiles(text, attachments, behavior, files, upload).then((disposition) => {
+				if (disposition.accepted) noteSent();
+				return disposition;
+			});
+		noteSent();
+		if (behavior !== "interrupt") {
+			performSend(text, attachments, behavior);
+			return { accepted: true };
+		}
+		abortThenSend(text, attachments);
 		return { accepted: true };
 	};
 
@@ -658,6 +746,7 @@ export default function ChatView({
 		void removeQueued(kind, index).catch(() => {});
 
 	const onAbort = () => {
+		composerRef.current?.refocus();
 		void getTransport()
 			.request("session.abort", { sessionId, restoreQueue: true })
 			.then(({ restoredQueue }) => {
@@ -735,6 +824,35 @@ export default function ChatView({
 		else composerRef.current?.openHistory();
 	}, [historyOpenRequest, sessionId, historyOverlayOpen, cycleScope]);
 
+	const composerHeld = imageDraft.upload !== null;
+	useLayoutEffect(() => {
+		const composer = composerRef.current;
+		if (!composerEdit || !composer || composerHeld) return;
+		composer.applyEdit(composerEdit.kind, composerEdit.text);
+		useAppStore.getState().consumeComposerEdit(sessionId, composerEdit.id);
+	}, [composerEdit, sessionId, composerHeld]);
+
+	const mayClaimFocus = useCallback(
+		(toolCallId: string) =>
+			selectQuestionMayClaimFocus(useAppStore.getState(), sessionId, toolCallId),
+		[sessionId],
+	);
+	const composerFocusRequested = useAppStore((s) =>
+		selectComposerFocusRequested(s, workspaceId, sessionId),
+	);
+	useEffect(() => {
+		if (!composerFocusRequested) return;
+		const store = useAppStore.getState();
+		const dismissHistory = store.composerFocusRequest?.dismissHistory === true;
+		const waiting = awaitingToolCallIdOf(store.sessions[sessionId]?.hostState ?? null) ?? null;
+		store.serveComposerFocusRequest(sessionId, waiting);
+		if (dismissHistory) {
+			if (store.historyOpenRequest?.sessionId === sessionId) store.clearHistoryOpen();
+			if (historyOverlayOpen) closeHistory();
+		}
+		composerRef.current?.refocus();
+	}, [composerFocusRequested, sessionId, historyOverlayOpen, closeHistory]);
+
 	const widgetEntries = Object.entries(extUiWidget);
 	const disableNotice = () => {
 		setDisablingNotice(true);
@@ -745,6 +863,16 @@ export default function ChatView({
 			.finally(() => setDisablingNotice(false));
 	};
 	const focusComposer = useCallback(() => composerRef.current?.refocus(), []);
+	const waitingQuestion = useCallback(
+		() => dockTarget?.querySelector<HTMLElement>(FOCUS_CLAIM) ?? null,
+		[dockTarget],
+	);
+	const focusWaitingQuestion = () => {
+		const claim = waitingQuestion();
+		if (!claim) return false;
+		focusAndReveal(claim);
+		return document.activeElement === claim;
+	};
 	// Keep a stable `onTryAgain` identity (it is passed to every transcript row) while always calling the
 	// latest `performSend` closure.
 	const performSendRef = useRef(performSend);
@@ -752,6 +880,194 @@ export default function ChatView({
 		performSendRef.current = performSend;
 	});
 	const onTryAgain = useCallback(() => performSendRef.current(TRY_AGAIN_PROMPT, [], "send"), []);
+	const disableServerFallback = useCallback(async () => {
+		try {
+			await getTransport().request("session.disableServerFallback", { sessionId });
+		} catch (err) {
+			if (wsErrorCode(err) !== "SERVER_FALLBACK_NOT_USED") throw err;
+		}
+		performSendRef.current(TRY_AGAIN_PROMPT, [], "send");
+	}, [sessionId]);
+	const sendSuggestion = useCallback(
+		(text: string) => performSendRef.current(text, [], "send"),
+		[],
+	);
+	const editSuggestion = useCallback(
+		(text: string) => composerRef.current?.insertAtCaret(text),
+		[],
+	);
+
+	const composerAtTop = chatMessageOrder === "newest-first";
+	const historyOverlay = (
+		<HistoryOverlay
+			side={composerAtTop ? "below" : "above"}
+			state={historyState}
+			workspaceNames={workspaceNames}
+			onQueryChange={setQuery}
+			onSetScope={setScope}
+			onToggleStage={toggleStage}
+			onMoveSelection={moveSelection}
+			onClose={onDismissHistory}
+			onOutsidePress={onHistoryOutsidePress}
+			onInsert={onInsertHit}
+			onInsertAndSend={onInsertAndSendHit}
+			onOpenMessage={openMessage}
+			onSaveAsTemplate={onSaveAsTemplateHit}
+			onDeleteChat={(wsId, id) => void onDeleteHistoryChat(wsId, id)}
+			canDeleteChat={(wsId) => selectWorkspaceById(useAppStore.getState(), wsId)?.kind !== "chat"}
+		/>
+	);
+	const composer = (
+		<Composer
+			placement={composerAtTop ? "header" : "bottom"}
+			ref={composerRef}
+			value={draft}
+			onChange={(v) => useAppStore.getState().setChatDraft(sessionId, v)}
+			readDraft={readDraft}
+			imageOwner={imageOwner}
+			acceptsFiles={acceptsFiles}
+			onAttachmentNotice={toast.info}
+			isStreaming={isStreaming}
+			awaitingResponse={awaitingResponse}
+			growthLimit={composerGrowthLimit}
+			commands={mergedCommands}
+			templatePending={templatePending}
+			mentionCandidates={mentionCandidates}
+			recentPrompts={recentPrompts}
+			models={models}
+			modelsRefreshing={modelsRefreshing}
+			onRefreshModels={onRefreshModels}
+			currentModel={currentModel}
+			thinkingLevel={thinkingLevel}
+			modelPreferences={modelPreferences}
+			onMentionQuery={onMentionQuery}
+			onSlashActive={setSlashActive}
+			onSelectModel={onSelectModel}
+			onSelectThinking={onSelectThinking}
+			onSubmit={onSubmit}
+			onAbort={onAbort}
+			onEnterTranscript={() => transcriptRef.current?.focusNewest()}
+			onShiftTabOut={focusWaitingQuestion}
+			onScrollTranscript={(direction) => transcriptRef.current?.scrollPage(direction)}
+			onHistoryOpen={onHistoryOpen}
+			onPickTemplate={onPickTemplate}
+			onManageTemplates={onManageTemplates}
+			templatesEmpty={templatesEmpty}
+			pullRequests={pullRequests}
+			pullRequestNotice={t("chat.prCompletion.busyWorkspace")}
+			collapsible={composerCollapse}
+			holdOpen={historyState.open}
+			focusKeys={composerKeys}
+			activity={liveActivity?.status ?? null}
+			activityPreview={
+				liveActivity ? (
+					<ActivityPreview
+						model={
+							liveActivity.model
+								? (findModel(liveActivity.model)?.name ?? liveActivity.model)
+								: (currentModel?.name ?? null)
+						}
+						level={liveActivity.model ? liveActivity.level : currentModel ? thinkingLevel : null}
+						steps={liveActivity.steps}
+						context={stats?.contextUsage ?? null}
+					/>
+				) : null
+			}
+			outcome={roundOutcome}
+			background={(placement, opensDown) => (
+				<IslandBubbles
+					placement={placement}
+					opensDown={opensDown}
+					resources={
+						resources.visible
+							? {
+									commands: resources.groups.commands.length,
+									subagents: resources.groups.subagents.length,
+									mcpAttention: resources.groups.mcpAttentionCount,
+									finishedAt: finishedAt(resources.groups),
+								}
+							: null
+					}
+					openColumn={resourcesCard.highlight}
+					onOpenCard={resourcesCard.open}
+					onOpenFinished={openResources}
+					queue={queue}
+					onEditQueued={onEditQueued}
+					onRemoveQueued={onRemoveQueued}
+				/>
+			)}
+		/>
+	);
+	const chrome = [
+		<div
+			key="dock"
+			ref={setDockTarget}
+			data-testid="chat-dock"
+			className="flex max-h-[calc(var(--question-panel-height)*1cqh)] min-h-0 flex-col"
+		/>,
+		widgetEntries.length > 0 ? (
+			<div
+				key="widgets"
+				className={cn(
+					"shrink-0 border-border-default bg-container-elevated-bg px-12 py-4 text-text-muted tr-text-metadata",
+					composerAtTop ? "border-b" : "border-t",
+				)}
+			>
+				{widgetEntries.map(([key, lines]) => (
+					<div key={key}>{lines.join(" ")}</div>
+				))}
+			</div>
+		) : null,
+		notice === "anthropicExtraUsage" ? (
+			<ExtraUsageNotice
+				key="notice"
+				context="chat"
+				className={cn("mx-12 shrink-0", composerAtTop ? "mt-8" : "mb-8")}
+				onDismiss={() => useAppStore.getState().dismissSessionNotice(sessionId)}
+				onDisable={disableNotice}
+				disabling={disablingNotice}
+			/>
+		) : null,
+		<RepeatHintSlot
+			key="repeat"
+			draft={draft}
+			location={repeatLocation}
+			lastSent={lastSent}
+			className={cn("mx-12 shrink-0", composerAtTop ? "mt-8" : "mb-8")}
+			onUseCommand={(command) => {
+				useAppStore.getState().setChatDraft(sessionId, command);
+				composerRef.current?.refocus();
+			}}
+			onCommandsChanged={refreshCommands}
+		/>,
+		<SuggestionChips
+			key="chips"
+			sessionId={sessionId}
+			suggestions={suggestions}
+			onSend={sendSuggestion}
+			onEdit={editSuggestion}
+			shortcuts={suggestionShortcuts}
+			chatRoot={chatRoot}
+		/>,
+	];
+	const cardAtHeader = resourcesCard.edge === "header";
+	const dockedResourcesCard = (
+		<DockedResourcesCard
+			workspaceId={workspaceId}
+			sessionId={sessionId}
+			card={resourcesCard}
+			data={resourcesCardData}
+		/>
+	);
+	const floatingResourcesCard = (
+		<FloatingResourcesCard
+			workspaceId={workspaceId}
+			sessionId={sessionId}
+			card={resourcesCard}
+			data={resourcesCardData}
+			boundary={chatRoot}
+		/>
+	);
 
 	return (
 		<div
@@ -761,185 +1077,60 @@ export default function ChatView({
 			data-message-order={chatMessageOrder}
 			className="flex h-full min-h-0 min-w-0 flex-col bg-container-workspace-bg [container-type:size]"
 		>
-			<div className="shrink-0">
+			<div className="relative shrink-0">
+				{cardAtHeader ? floatingResourcesCard : null}
 				<ChatHeader
-					resources={
-						resources.visible ? (
-							<span className="flex shrink-0 items-center gap-2">
-								<ResourcesButton
-									ref={resourcesTrigger}
-									activeCount={
-										resources.authoritative
-											? resources.groups.activeCount + resources.groups.mcpActiveCount
-											: null
-									}
-									working={resources.authoritative && resources.groups.activeCount > 0}
-									freshCount={freshResults.count}
-									open={inspectorOpen}
-									onClick={() => setInspectorOpen(!inspectorOpen)}
-								/>
-								{resources.groups.mcpAttentionCount > 0 ? (
-									<ResourcesAttention
-										count={resources.groups.mcpAttentionCount}
-										onOpen={openMcpSettings}
-									/>
-								) : null}
-							</span>
-						) : null
-					}
+					items={headerItems}
+					menuData={headerMenuData}
 					stats={stats}
 					statusEntries={Object.entries(extUiStatus)}
-					skillsStale={skillsStale}
-					{...(projectId ? { onOpenSkills: () => setSkillsOpen(true) } : {})}
+					links={headerLinks}
+					onOpenContext={openContext}
+					island={
+						composerAtTop ? (
+							<>
+								{composer}
+								{historyOverlay}
+							</>
+						) : undefined
+					}
 				/>
 			</div>
-			<ChatTranscript
-				ref={transcriptRef}
-				sessionId={sessionId}
-				workspaceId={workspaceId}
-				onOpenFile={onOpenFile}
-				workspaceRoot={workspaceRoot}
-				focusComposer={focusComposer}
-				openSubagentTranscript={setTranscriptChildId}
-				resultOpener={resultOpener}
-				markResultSeen={markResultSeen}
-				onTryAgain={onTryAgain}
-				historyOpen={historyState.open}
-				inspectorOpen={inspectorOpen}
-				stillRunning={stillRunning}
-				readMcpOutput={supportsMcp ? readMcpOutput : undefined}
-				openMcpSettings={supportsMcp ? openMcpSettings : undefined}
-				openProviderSettings={openProviderSettings}
-				findModel={findModel}
-				resourcesOverlay={
-					resources.visible ? (
-						<ResourcesInspector
-							open={inspectorOpen}
-							onOpenChange={setInspectorOpen}
-							onCloseAutoFocus={returnToResources}
-							{...resources.groups}
-							now={now}
-							authoritative={resources.authoritative}
-							loading={resources.loading}
-							staleness={resources.staleness}
-							error={resources.projection?.error ?? null}
-							actions={resources.actions}
-							newIds={freshIds}
-							expanded={inspectorExpanded}
-							onExpandedChange={setFinishedExpanded}
-							{...(resources.loadOlder ? { onLoadMore: resources.loadOlder } : {})}
-							retained={resources.retained}
-							selectedId={inspectorSelectedId}
-							onSelect={selectResource}
-							onRetry={resources.retry}
-							onStopCommand={resources.stopCommand}
-							onStopSubagent={resources.stopSubagent}
-							onStopAll={() => setStopAllOpen(true)}
-							onMcpSetEnabled={resources.setMcpEnabled}
-							onMcpReconnect={resources.reconnectMcp}
-							onOpenMcpSettings={openMcpSettings}
-							renderSubagentModel={renderSubagentModel}
-							detail={
-								selectedCommandId ? (
-									<CommandLogView
-										{...commandLog}
-										onRetry={commandLog.retry}
-										interrupted={
-											resources.groups.finishedCommands.find(
-												(command) => command.id === selectedCommandId,
-											)?.interrupted === true
-										}
-										retained={resources.retained}
-									/>
-								) : selectedSubagentId ? (
-									<SubagentTranscriptPane
-										key={selectedSubagentId}
-										workspaceId={workspaceId}
-										parentSessionId={sessionId}
-										childSessionId={selectedSubagentId}
-									/>
-								) : null
-							}
-						/>
-					) : null
-				}
-			/>
-			{widgetEntries.length > 0 ? (
-				<div className="shrink-0 border-border-default border-t bg-container-elevated-bg px-12 py-4 text-text-muted tr-text-metadata">
-					{widgetEntries.map(([key, lines]) => (
-						<div key={key}>{lines.join(" ")}</div>
-					))}
-				</div>
-			) : null}
-			<QueueStrip queue={queue} onEdit={onEditQueued} onRemove={onRemoveQueued} />
-			{resources.visible && !inspectorOpen ? (
-				<ResourcesDock
-					commands={resources.groups.commands}
-					subagents={resources.groups.subagents}
-					finishedCount={resources.groups.finishedCount}
-					freshCount={freshResults.count}
-					now={now}
-					authoritative={resources.authoritative}
-					staleness={resources.staleness}
-					actions={resources.actions}
-					onInspect={openInspector}
-					onOpenFinished={openFinished}
-					onStopCommand={resources.stopCommand}
-					onStopSubagent={resources.stopSubagent}
+			{cardAtHeader ? dockedResourcesCard : null}
+			{composerAtTop ? [...chrome].reverse() : null}
+			<ChatMediaContext.Provider
+				value={{ resolveUrl: hostUrl, retryEpoch: syncedConnectionGeneration }}
+			>
+				<ChatTranscript
+					ref={transcriptRef}
+					sessionId={sessionId}
+					workspaceId={workspaceId}
+					onOpenFile={onOpenFile}
+					workspaceRoot={workspaceRoot}
+					focusComposer={focusComposer}
+					waitingQuestion={waitingQuestion}
+					mayClaimFocus={mayClaimFocus}
+					landingChord={landingChord}
+					openSubagentTranscript={openSubagentTranscript}
+					resultOpener={resultOpener}
+					onTryAgain={onTryAgain}
+					historyOpen={historyState.open}
+					latestEdgeCovered={resourcesCard.coversLatest}
+					stillRunning={stillRunning}
+					readMcpOutput={supportsMcp ? readMcpOutput : undefined}
+					openMcpSettings={supportsMcp ? openMcpSettings : undefined}
+					openProviderSettings={openProviderSettings}
+					disableServerFallback={supportsFallbackRepair ? disableServerFallback : undefined}
+					findModel={findModel}
+					dockTarget={dockTarget}
 				/>
-			) : null}
-			{notice === "anthropicExtraUsage" ? (
-				<ExtraUsageNotice
-					context="chat"
-					className="mx-12 mb-8 shrink-0"
-					onDismiss={() => useAppStore.getState().dismissSessionNotice(sessionId)}
-					onDisable={disableNotice}
-					disabling={disablingNotice}
-				/>
-			) : null}
-			<div className="relative shrink-0">
-				<HistoryOverlay
-					state={historyState}
-					workspaceNames={workspaceNames}
-					onQueryChange={setQuery}
-					onSetScope={setScope}
-					onToggleStage={toggleStage}
-					onMoveSelection={moveSelection}
-					onClose={onDismissHistory}
-					onOutsidePress={onHistoryOutsidePress}
-					onInsert={onInsertHit}
-					onInsertAndSend={onInsertAndSendHit}
-					onOpenMessage={openMessage}
-					onSaveAsTemplate={onSaveAsTemplateHit}
-					onDeleteChat={(wsId, id) => void onDeleteHistoryChat(wsId, id)}
-				/>
-				<Composer
-					ref={composerRef}
-					value={draft}
-					onChange={(v) => useAppStore.getState().setChatDraft(sessionId, v)}
-					isStreaming={isStreaming}
-					growthLimit={composerGrowthLimit}
-					commands={mergedCommands}
-					templatePending={templatePending}
-					mentionCandidates={mentionCandidates}
-					recentPrompts={recentPrompts}
-					models={models}
-					modelsRefreshing={modelsRefreshing}
-					onRefreshModels={onRefreshModels}
-					currentModel={currentModel}
-					thinkingLevel={thinkingLevel}
-					modelPreferences={modelPreferences}
-					onMentionQuery={onMentionQuery}
-					onSlashActive={setSlashActive}
-					onSelectModel={onSelectModel}
-					onSelectThinking={onSelectThinking}
-					onSubmit={onSubmit}
-					onAbort={onAbort}
-					onHistoryOpen={onHistoryOpen}
-					onPickTemplate={onPickTemplate}
-					onManageTemplates={onManageTemplates}
-					templatesEmpty={templatesEmpty}
-				/>
+			</ChatMediaContext.Provider>
+			{composerAtTop ? null : chrome}
+			{cardAtHeader ? null : dockedResourcesCard}
+			<div className={cn("relative shrink-0", composerAtTop && !cardAtHeader && "pb-8")}>
+				{cardAtHeader ? null : floatingResourcesCard}
+				{composerAtTop ? null : historyOverlay}
+				{composerAtTop ? null : composer}
 			</div>
 			<TemplateEditorDialog
 				open={saveAsTemplateHit != null}
@@ -949,44 +1140,6 @@ export default function ChatView({
 				workspaceId={workspaceId}
 				initialBody={saveAsTemplateHit?.text ?? ""}
 			/>
-			<Dialog open={stopAllOpen} onOpenChange={setStopAllOpen}>
-				<DialogContent onCloseAutoFocus={returnToResources}>
-					<DialogTitle>{t("chat.view.stopAllTitle")}</DialogTitle>
-					<DialogDescription>
-						{t("chat.view.stopAllDescription", { count: resources.groups.subagents.length })}
-					</DialogDescription>
-					<DialogFooter>
-						<Button variant="ghost" onClick={() => setStopAllOpen(false)}>
-							{t("common.cancel")}
-						</Button>
-						<Button
-							data-testid="resources-stop-all-confirm"
-							disabled={
-								!resources.authoritative ||
-								resources.groups.subagents.length === 0 ||
-								resources.actions.all?.pending
-							}
-							onClick={() => {
-								resources.stopAll();
-								setStopAllOpen(false);
-							}}
-						>
-							{t("chat.view.stopAllConfirm", { count: resources.groups.subagents.length })}
-						</Button>
-					</DialogFooter>
-				</DialogContent>
-			</Dialog>
-			{transcriptChildId ? (
-				<SubagentTranscriptDialog
-					key={`${workspaceId}:${sessionId}:${transcriptChildId}`}
-					workspaceId={workspaceId}
-					parentSessionId={sessionId}
-					childSessionId={transcriptChildId}
-					onOpenChange={(open) => {
-						if (!open) setTranscriptChildId(null);
-					}}
-				/>
-			) : null}
 			{projectId ? (
 				<SkillsDialog
 					projectId={projectId}

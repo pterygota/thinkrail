@@ -1,14 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import type { AgentMessage, ImageContent } from "@thinkrail/contracts";
 import {
-	guardOversizedImages,
-	imageDimensions,
+	type AgentMessage,
+	type ImageContent,
+	REQUEST_IMAGE_BASE64_BUDGET,
+} from "@thinkrail/contracts";
+import { imageDimensions } from "../images";
+import {
+	ANTHROPIC_IMAGE_COUNT_FALLBACK,
+	CONTEXT_IMAGE_BASE64_BUDGET,
+	guardImages,
 	isAnthropicFamilyModel,
 	MANY_IMAGE_EDGE_LIMIT,
 	MANY_IMAGE_THRESHOLD,
 	oversizedImageGuard,
 	SINGLE_IMAGE_EDGE_LIMIT,
 } from "./imageGuard";
+
+const guardOversizedImages = (messages: AgentMessage[]) =>
+	guardImages(messages, { providerCaps: true });
+
+function guardedContent(guarded: AgentMessage[] | undefined, index: number) {
+	const message = guarded?.[index] as { content?: { type: string; text?: string }[] } | undefined;
+	if (!message?.content) throw new Error(`no guarded message at ${index}`);
+	return message.content;
+}
 
 function pngBytes(width: number, height: number): Buffer {
 	const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -193,7 +208,7 @@ describe("guardOversizedImages", () => {
 		const messages = [user([image(pngBytes(9000, 100))])];
 		const guarded = guardOversizedImages(messages);
 		expect(guarded).toBeDefined();
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		expect(content).toHaveLength(1);
 		expect(content[0]?.type).toBe("text");
 		expect(content[0]?.text).toContain("9000×100");
@@ -209,9 +224,9 @@ describe("guardOversizedImages", () => {
 		];
 		const guarded = guardOversizedImages(messages);
 		expect(guarded).toBeDefined();
-		const tr = (guarded?.[0] as { content: { type: string }[] }).content;
+		const tr = guardedContent(guarded, 0);
 		expect(tr.every((b) => b.type === "image")).toBe(true);
-		const u = (guarded?.[1] as { content: { type: string; text?: string }[] }).content;
+		const u = guardedContent(guarded, 1);
 		expect(u[0]?.type).toBe("text");
 		expect(u[0]?.text).toContain(`${MANY_IMAGE_EDGE_LIMIT}px`);
 	});
@@ -230,7 +245,7 @@ describe("guardOversizedImages", () => {
 			toolResult([{ type: "text", text: "read it" }, image(jpegBytes(9500, 200), "image/jpeg")]),
 		];
 		const guarded = guardOversizedImages(messages);
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		expect(content[0]).toEqual({ type: "text", text: "read it" });
 		expect(content[1]?.type).toBe("text");
 		expect(content[1]?.text).toContain("9500×200");
@@ -258,7 +273,7 @@ describe("guardOversizedImages", () => {
 		]);
 		const guarded = guardOversizedImages([user([image(hugeGif, "image/gif"), image(hugeMystery)])]);
 		expect(guarded).toBeDefined();
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		expect(content.every((b) => b.type === "text")).toBe(true);
 		expect(content[0]?.text).toContain("4.5MB image payload limit");
 		expect(content[1]?.text).toContain("4.5MB image payload limit");
@@ -272,7 +287,7 @@ describe("guardOversizedImages", () => {
 		expect(decoded.length).toBeLessThan(5 * 1024 * 1024);
 		expect(decoded.toString("base64").length).toBeGreaterThan(4.5 * 1024 * 1024);
 		const guarded = guardOversizedImages([user([image(decoded, "image/gif")])]);
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		expect(content[0]?.text).toContain("4.5MB image payload limit");
 	});
 
@@ -284,10 +299,16 @@ describe("guardOversizedImages", () => {
 			]),
 		]);
 		expect(guarded).toBeDefined();
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		expect(content[0]?.type).toBe("text");
 		expect(content[0]?.text).toContain("media type image/heic is not supported");
 		expect(content[1]?.type).toBe("image");
+	});
+
+	test("the context image budget sits under Anthropic's 32MB request cap and never under one message's", () => {
+		expect(CONTEXT_IMAGE_BASE64_BUDGET).toBe(24 * 1024 * 1024);
+		expect(CONTEXT_IMAGE_BASE64_BUDGET).toBeLessThan(32 * 1024 * 1024);
+		expect(CONTEXT_IMAGE_BASE64_BUDGET).toBeGreaterThanOrEqual(REQUEST_IMAGE_BASE64_BUDGET);
 	});
 
 	test("strips largest-first down to the request-wide 24MB image budget — each image alone is legal", () => {
@@ -303,7 +324,7 @@ describe("guardOversizedImages", () => {
 		const blocks = [3.1, 3.1, 3.1, 3.1, 3.1, 3.2, 3.3].map((m) => gif(Math.round(m * mib)));
 		const guarded = guardOversizedImages([user(blocks)]);
 		expect(guarded).toBeDefined();
-		const content = (guarded?.[0] as { content: { type: string; text?: string }[] }).content;
+		const content = guardedContent(guarded, 0);
 		const stripped = content.filter((b) => b.type === "text");
 		const kept = content.filter((b) => b.type === "image");
 		expect(stripped.length).toBe(2);
@@ -340,9 +361,9 @@ describe("guardOversizedImages", () => {
 		];
 		const guarded = guardOversizedImages(messages);
 		expect(guarded).toBeDefined();
-		const tr = (guarded?.[0] as { content: { type: string }[] }).content;
+		const tr = guardedContent(guarded, 0);
 		expect(tr.every((b) => b.type === "image")).toBe(true);
-		const u = (guarded?.[1] as { content: { type: string; text?: string }[] }).content;
+		const u = guardedContent(guarded, 1);
 		expect(u[0]?.type).toBe("text");
 		expect(u[0]?.text).toContain("2600×100");
 		expect(u[1]?.type).toBe("image");
@@ -373,7 +394,16 @@ describe("isAnthropicFamilyModel", () => {
 
 type ContextHandler = (
 	event: { type: "context"; messages: AgentMessage[] },
-	ctx: { model: { api?: string; provider?: string; id?: string } | undefined },
+	ctx: {
+		model:
+			| {
+					api?: string;
+					provider?: string;
+					id?: string;
+					inputLimits?: { images?: { maxPerRequest?: number } };
+			  }
+			| undefined;
+	},
 ) => unknown;
 
 function registeredHandler(): ContextHandler {
@@ -413,4 +443,159 @@ test("the guard is a no-op for a non-Anthropic model — the caps are Anthropic'
 		}),
 	).toBeUndefined();
 	expect(await handler(oversized, { model: undefined })).toBeUndefined();
+});
+
+describe("outgoing image count", () => {
+	test("trims the oldest images in steps below the 100-image fallback, preserving text and stored history on retries", async () => {
+		const handler = registeredHandler();
+		const messages = Array.from({ length: 182 }, (_, index) =>
+			user([{ type: "text", text: `caption ${index}` }, image(pngBytes(index + 1, 1))]),
+		);
+		const original = structuredClone(messages);
+		const event = { type: "context" as const, messages };
+		const result = (await handler(event, anthropicCtx)) as { messages: AgentMessage[] };
+		expect(result?.messages).toHaveLength(182);
+		for (let index = 0; index < messages.length; index++) {
+			const content = guardedContent(result.messages, index);
+			expect(content[0]).toEqual({ type: "text", text: `caption ${index}` });
+			if (index < 100) expect(content[1]?.text).toContain("at most 100 images");
+			else expect(result.messages[index]).toBe(messages[index]);
+		}
+		expect(messages).toEqual(original);
+		expect(await handler(event, anthropicCtx)).toEqual(result);
+		expect(await handler({ ...event, messages: result.messages }, anthropicCtx)).toBeUndefined();
+	});
+
+	test("counts occurrences across user and tool messages, even when the same image object is reused", async () => {
+		const shared = image(pngBytes(1, 1));
+		const messages = [
+			user([shared, { type: "text", text: "first caption" }, shared]),
+			toolResult([shared, { type: "text", text: "tool caption" }, shared]),
+			user("continue"),
+		];
+		const result = (await registeredHandler()(
+			{ type: "context", messages },
+			{ model: { ...anthropicCtx.model, inputLimits: { images: { maxPerRequest: 1 } } } },
+		)) as { messages: AgentMessage[] };
+		const first = guardedContent(result?.messages, 0);
+		const second = guardedContent(result?.messages, 1);
+		expect(first.map((block) => block.type)).toEqual(["text", "text", "text"]);
+		expect(first[1]).toEqual({ type: "text", text: "first caption" });
+		expect(second[0]?.text).toContain("at most 1 image per request");
+		expect(second[1]).toEqual({ type: "text", text: "tool caption" });
+		expect(second[2]).toBe(shared);
+		expect(result.messages[1]).toMatchObject({
+			toolCallId: "tc1",
+			toolName: "read",
+			isError: false,
+		});
+		expect(result.messages[2]).toBe(messages[2]);
+		expect(guardedContent(messages, 0)[0]).toBe(shared);
+		expect(guardedContent(messages, 1)[0]).toBe(shared);
+	});
+
+	test("honors an explicit 600-image capacity and leaves an exact-count request alone", async () => {
+		const handler = registeredHandler();
+		const messages = [user(Array.from({ length: 182 }, () => image(pngBytes(1, 1))))];
+		for (const maxPerRequest of [182, 600]) {
+			expect(
+				await handler(
+					{ type: "context", messages },
+					{ model: { ...anthropicCtx.model, inputLimits: { images: { maxPerRequest } } } },
+				),
+			).toBeUndefined();
+		}
+	});
+
+	test("obeys another provider's declared count without applying Anthropic dimension rules", async () => {
+		const newest = image(pngBytes(9500, 1));
+		const messages = [user([image(pngBytes(1, 1)), image(pngBytes(2, 1)), newest])];
+		const result = (await registeredHandler()(
+			{ type: "context", messages },
+			{
+				model: {
+					provider: "other-provider",
+					id: "vision-model",
+					inputLimits: { images: { maxPerRequest: 2 } },
+				},
+			},
+		)) as { messages: AgentMessage[] };
+		const content = guardedContent(result?.messages, 0);
+		expect(content[0]?.text).toContain("at most 2 images");
+		expect(content[1]?.type).toBe("image");
+		expect(content[2]).toBe(newest);
+	});
+
+	test.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+		"invalid count metadata (%s) uses the Anthropic fallback but does not invent another provider's cap",
+		async (maxPerRequest) => {
+			const handler = registeredHandler();
+			const event = {
+				type: "context" as const,
+				messages: [user(Array.from({ length: 101 }, () => image(pngBytes(1, 1))))],
+			};
+			const inputLimits = { images: { maxPerRequest } };
+			const result = (await handler(event, {
+				model: { ...anthropicCtx.model, inputLimits },
+			})) as { messages: AgentMessage[] };
+			const content = guardedContent(result?.messages, 0);
+			expect(content[0]?.text).toContain(`at most ${ANTHROPIC_IMAGE_COUNT_FALLBACK} images`);
+			expect(content.filter((block) => block.type === "image")).toHaveLength(81);
+			expect(
+				await handler(event, { model: { provider: "other-provider", inputLimits } }),
+			).toBeUndefined();
+		},
+	);
+
+	test("the trim point moves once per step, so the kept prefix stays stable as images arrive", async () => {
+		const handler = registeredHandler();
+		const omitted = async (count: number) => {
+			const messages = Array.from({ length: count }, (_, index) =>
+				user([image(pngBytes(index + 1, 1))]),
+			);
+			const result = (await handler({ type: "context", messages }, anthropicCtx)) as {
+				messages: AgentMessage[];
+			};
+			return result.messages.findIndex(
+				(_, index) => guardedContent(result.messages, index)[0]?.type === "image",
+			);
+		};
+		expect(await omitted(101)).toBe(20);
+		expect(await omitted(110)).toBe(20);
+		expect(await omitted(120)).toBe(20);
+		expect(await omitted(121)).toBe(40);
+	});
+
+	test("the count runs before the request-wide budget, so it never strips the newest images", async () => {
+		const sized = (kib: number, index: number) =>
+			image(Buffer.concat([pngBytes(index + 1, 1), Buffer.alloc(kib * 768)]));
+		const messages = [
+			...Array.from({ length: 60 }, (_, index) => user([sized(100, index)])),
+			...Array.from({ length: 90 }, (_, index) => user([sized(250, 60 + index)])),
+		];
+		const total = messages.reduce(
+			(sum, message) => sum + (guardedContent([message], 0)[0] as ImageContent).data.length,
+			0,
+		);
+		expect(total).toBeGreaterThan(CONTEXT_IMAGE_BASE64_BUDGET);
+		const result = (await registeredHandler()({ type: "context", messages }, anthropicCtx)) as {
+			messages: AgentMessage[];
+		};
+		for (let index = 0; index < messages.length; index++) {
+			if (index < 60)
+				expect(guardedContent(result.messages, index)[0]?.text).toContain("at most 100");
+			else expect(result.messages[index]).toBe(messages[index]);
+		}
+	});
+
+	test("already rejected oversized images do not consume the recent-image allowance", async () => {
+		const keep = image(pngBytes(1, 1));
+		const result = (await registeredHandler()(
+			{ type: "context", messages: [user([keep, image(pngBytes(9000, 1))])] },
+			{ model: { ...anthropicCtx.model, inputLimits: { images: { maxPerRequest: 1 } } } },
+		)) as { messages: AgentMessage[] };
+		const content = guardedContent(result?.messages, 0);
+		expect(content[0]).toBe(keep);
+		expect(content[1]?.text).toContain("8000px");
+	});
 });

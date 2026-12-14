@@ -11,10 +11,12 @@ import {
 import { validateCustomLayoutPresets } from "./layoutPresets";
 import {
 	getConfig,
+	markProjectsFolderNoticeShown,
 	noteRecentModel,
 	resetConfigCache,
 	type SettingsPublisher,
 	setSettingsPublisher,
+	setSubagentEnabled,
 	updateConfig,
 } from "./settings";
 
@@ -59,22 +61,22 @@ test("getConfig falls back to DEFAULT_CONFIG when no config.json exists", () => 
 	expect(getConfig()).toEqual(DEFAULT_CONFIG);
 });
 
-test.each([
-	true,
-	false,
-])("legacy analytics preference %s seeds selection without consent", (enabled) => {
-	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ analyticsEnabled: enabled }));
-	expect(getConfig()).toMatchObject({
-		analyticsEnabled: enabled,
-		analyticsConsentConfirmed: false,
-	});
-	updateConfig({ theme: "light" });
-	resetConfigCache();
-	expect(getConfig()).toMatchObject({
-		analyticsEnabled: enabled,
-		analyticsConsentConfirmed: false,
-	});
-});
+test.each([true, false])(
+	"legacy analytics preference %s seeds selection without consent",
+	(enabled) => {
+		writeFileSync(join(dataDir, "config.json"), JSON.stringify({ analyticsEnabled: enabled }));
+		expect(getConfig()).toMatchObject({
+			analyticsEnabled: enabled,
+			analyticsConsentConfirmed: false,
+		});
+		updateConfig({ theme: "light" });
+		resetConfigCache();
+		expect(getConfig()).toMatchObject({
+			analyticsEnabled: enabled,
+			analyticsConsentConfirmed: false,
+		});
+	},
+);
 
 test("new and malformed analytics config defaults off and unconfirmed", () => {
 	expect(getConfig()).toMatchObject({ analyticsEnabled: false, analyticsConsentConfirmed: false });
@@ -86,21 +88,24 @@ test("new and malformed analytics config defaults off and unconfirmed", () => {
 	expect(getConfig()).toMatchObject({ analyticsEnabled: false, analyticsConsentConfirmed: false });
 });
 
-test.each([
-	true,
-	false,
-])("explicit analytics choice %s persists and broadcasts atomically", (enabled) => {
-	const published: AppConfig[] = [];
-	setSettingsPublisher((config) => published.push(config));
-	updateConfig({ analyticsEnabled: enabled, analyticsConsentConfirmed: true });
-	expect(published).toHaveLength(1);
-	expect(published[0]).toMatchObject({
-		analyticsEnabled: enabled,
-		analyticsConsentConfirmed: true,
-	});
-	resetConfigCache();
-	expect(getConfig()).toMatchObject({ analyticsEnabled: enabled, analyticsConsentConfirmed: true });
-});
+test.each([true, false])(
+	"explicit analytics choice %s persists and broadcasts atomically",
+	(enabled) => {
+		const published: AppConfig[] = [];
+		setSettingsPublisher((config) => published.push(config));
+		updateConfig({ analyticsEnabled: enabled, analyticsConsentConfirmed: true });
+		expect(published).toHaveLength(1);
+		expect(published[0]).toMatchObject({
+			analyticsEnabled: enabled,
+			analyticsConsentConfirmed: true,
+		});
+		resetConfigCache();
+		expect(getConfig()).toMatchObject({
+			analyticsEnabled: enabled,
+			analyticsConsentConfirmed: true,
+		});
+	},
+);
 
 test("preference-only updates cannot infer expanded consent", () => {
 	updateConfig({ analyticsEnabled: true });
@@ -322,7 +327,10 @@ test("empty and multi-key valid updates persist and publish", () => {
 		defaultEffort: "high",
 		subagentsEnabled: false,
 	});
-	expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))).toEqual(next);
+	expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))).toEqual({
+		...next,
+		configVersion: 1,
+	});
 	expect(published).toEqual([DEFAULT_CONFIG, next]);
 });
 
@@ -365,6 +373,25 @@ test("reviewAutoFix defaults off; an old config without it loads the default; to
 	expect(getConfig().reviewAutoFix).toBe(true);
 });
 
+test("reviewAutoFixRounds defaults to 3; an old or malformed value loads the default; out-of-range updates reject", () => {
+	expect(DEFAULT_CONFIG.reviewAutoFixRounds).toBe(3);
+	writeFileSync(
+		join(dataDir, "config.json"),
+		JSON.stringify({ theme: "dark", reviewAutoFixRounds: 99 }),
+	);
+	resetConfigCache();
+	expect(getConfig().reviewAutoFixRounds).toBe(3);
+	expect(updateConfig({ reviewAutoFixRounds: 5 }).reviewAutoFixRounds).toBe(5);
+	resetConfigCache();
+	expect(getConfig().reviewAutoFixRounds).toBe(5);
+	for (const bad of [0, 11, 2.5, "3"]) {
+		expect(() => updateConfig({ reviewAutoFixRounds: bad as number })).toThrow(
+			"reviewAutoFixRounds",
+		);
+	}
+	expect(getConfig().reviewAutoFixRounds).toBe(5);
+});
+
 test("agentReviewEnabled defaults off; an old config loads the default; toggling on round-trips; non-boolean rejected", () => {
 	expect(DEFAULT_CONFIG.agentReviewEnabled).toBe(false);
 	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ theme: "dark" }));
@@ -376,6 +403,26 @@ test("agentReviewEnabled defaults off; an old config loads the default; toggling
 	expect(getConfig().agentReviewEnabled).toBe(true);
 	const invalid = { agentReviewEnabled: "nope" } as unknown as AppConfigUpdate;
 	expect(() => updateConfig(invalid)).toThrow("agentReviewEnabled must be a boolean");
+});
+
+test("otherAgentSkills is off for a new install, and every config it writes keeps it off", () => {
+	expect(DEFAULT_CONFIG.otherAgentSkills).toBe(false);
+	resetConfigCache();
+	expect(getConfig().otherAgentSkills).toBe(false);
+	updateConfig({ agentReviewEnabled: true });
+	resetConfigCache();
+	expect(getConfig().otherAgentSkills).toBe(false);
+});
+
+test("otherAgentSkills stays on for a config that predates it; opting out round-trips; non-boolean rejected", () => {
+	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ theme: "dark" }));
+	resetConfigCache();
+	expect(getConfig().otherAgentSkills).toBe(true);
+	expect(updateConfig({ otherAgentSkills: false }).otherAgentSkills).toBe(false);
+	resetConfigCache();
+	expect(getConfig().otherAgentSkills).toBe(false);
+	const invalid = { otherAgentSkills: 1 } as unknown as AppConfigUpdate;
+	expect(() => updateConfig(invalid)).toThrow("otherAgentSkills must be a boolean");
 });
 
 test("onboardingDismissed defaults off; an old config loads the default; dismissing round-trips; non-boolean rejected", () => {
@@ -448,6 +495,126 @@ test("a malformed disabled-extensions update is rejected; a malformed stored lis
 	expect(getConfig().disabledExtensions).toEqual([]);
 });
 
+test("disabled subagents default empty, round-trip deduped, and keep unknown names", () => {
+	expect(DEFAULT_CONFIG.disabledSubagents).toEqual([]);
+	const published: AppConfigUpdate[] = [];
+	setSettingsPublisher((_config, applied) => published.push(applied));
+	expect(getConfig().disabledSubagents).toEqual([]);
+	const next = updateConfig({ disabledSubagents: ["scout", "retired", "scout"] });
+	expect(next.disabledSubagents).toEqual(["scout", "retired"]);
+	expect(published.at(-1)?.disabledSubagents).toEqual(["scout", "retired", "scout"]);
+	resetConfigCache();
+	expect(getConfig().disabledSubagents).toEqual(["scout", "retired"]);
+	expect(updateConfig({ disabledSubagents: [] }).disabledSubagents).toEqual([]);
+});
+
+test("a malformed disabled-subagents update is rejected; a malformed stored list keeps valid names", () => {
+	const published: AppConfig[] = [];
+	setSettingsPublisher((config) => published.push(config));
+	const before = getConfig();
+	for (const value of ["scout", [""], ["  "], [1], null]) {
+		const invalid = { disabledSubagents: value } as unknown as AppConfigUpdate;
+		expect(() => updateConfig(invalid)).toThrow("disabledSubagents must be a list of agent names");
+	}
+	expect(getConfig()).toEqual(before);
+	expect(published).toEqual([]);
+	expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+
+	writeFileSync(
+		join(dataDir, "config.json"),
+		JSON.stringify({ disabledSubagents: ["scout", 3, "", "scout"] }),
+	);
+	resetConfigCache();
+	expect(getConfig().disabledSubagents).toEqual(["scout"]);
+	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ disabledSubagents: "scout" }));
+	resetConfigCache();
+	expect(getConfig().disabledSubagents).toEqual([]);
+});
+
+test("keybindings replace the whole map, keep unknown command ids and empty unbinds, and dedupe chords", () => {
+	expect(DEFAULT_CONFIG.keybindings).toEqual({});
+	const published: AppConfigUpdate[] = [];
+	setSettingsPublisher((_config, applied) => published.push(applied));
+	updateConfig({ keybindings: { "search.open": ["Mod+Alt+KeyS"] } });
+	const next = updateConfig({
+		keybindings: {
+			"group.splitRight": ["Ctrl+Alt+ArrowLeft", "Ctrl+Alt+ArrowLeft"],
+			"retired-extension.command": ["F6"],
+			"tab.close": [],
+		},
+	});
+	expect(next.keybindings).toEqual({
+		"group.splitRight": ["Ctrl+Alt+ArrowLeft"],
+		"retired-extension.command": ["F6"],
+		"tab.close": [],
+	});
+	expect(published.at(-1)?.keybindings?.["group.splitRight"]).toEqual([
+		"Ctrl+Alt+ArrowLeft",
+		"Ctrl+Alt+ArrowLeft",
+	]);
+	resetConfigCache();
+	expect(getConfig().keybindings).toEqual(next.keybindings);
+	expect(updateConfig({ keybindings: {} }).keybindings).toEqual({});
+});
+
+test("a malformed keybindings update is rejected whole with a code; nothing persists or publishes", () => {
+	const published: AppConfig[] = [];
+	setSettingsPublisher((config) => published.push(config));
+	const before = getConfig();
+	for (const value of [
+		null,
+		[],
+		{ "search.open": "Mod+KeyK" },
+		{ "search.open": ["Mod+k"] },
+		{ "search.open": ["Alt+Mod+KeyK"] },
+		{ "search.open": ["Mod+ShiftLeft"] },
+		{ "search.open": ["Mod+KeyK", 3] },
+		{ "": ["Mod+KeyK"] },
+	]) {
+		const invalid = { keybindings: value } as unknown as AppConfigUpdate;
+		let thrown: unknown;
+		try {
+			updateConfig(invalid);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toMatchObject({
+			code: "KEYBINDINGS_INVALID",
+			message: "keybindings must map command ids to lists of chords such as Mod+Alt+KeyS",
+		});
+	}
+	expect(getConfig()).toEqual(before);
+	expect(published).toEqual([]);
+	expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+});
+
+test("stored keybindings drop malformed chords and entries but keep unknown ids and explicit unbinds", () => {
+	writeFileSync(
+		join(dataDir, "config.json"),
+		JSON.stringify({
+			keybindings: {
+				"search.open": ["Mod+KeyK", "mod+k", "Mod+KeyK", 7],
+				"retired.command": ["Mod+Shift+KeyR"],
+				"tab.close": [],
+				"view.files": ["Shift+Mod+KeyE"],
+				"view.changes": "Mod+Shift+KeyG",
+				" ": ["F6"],
+			},
+		}),
+	);
+	resetConfigCache();
+	expect(getConfig().keybindings).toEqual({
+		"search.open": ["Mod+KeyK"],
+		"retired.command": ["Mod+Shift+KeyR"],
+		"tab.close": [],
+	});
+	for (const stored of [null, ["Mod+KeyK"], "Mod+KeyK"]) {
+		writeFileSync(join(dataDir, "config.json"), JSON.stringify({ keybindings: stored }));
+		resetConfigCache();
+		expect(getConfig().keybindings).toEqual({});
+	}
+});
+
 test("extension settings merge per extension and key, persist, and drop non-boolean stored values", () => {
 	expect(DEFAULT_CONFIG.extensionSettings).toEqual({});
 	const published: AppConfigUpdate[] = [];
@@ -507,6 +674,45 @@ test("disabled packages default empty, round-trip deduped, and reject a malforme
 	);
 	resetConfigCache();
 	expect(getConfig().disabledPackages).toEqual(["npm:x"]);
+});
+
+test("pull-request filters merge per project, forget with null, persist, and drop malformed values", () => {
+	expect(DEFAULT_CONFIG.pullRequestFilters).toEqual({});
+	expect(getConfig().pullRequestFilters).toEqual({});
+	updateConfig({ pullRequestFilters: { p1: { scope: "mine", drafts: false } } });
+	const next = updateConfig({
+		pullRequestFilters: { p2: { scope: "all", drafts: true, author: "ada" } },
+	});
+	expect(next.pullRequestFilters).toEqual({
+		p1: { scope: "mine", drafts: false },
+		p2: { scope: "all", drafts: true, author: "ada" },
+	});
+	expect(updateConfig({ pullRequestFilters: { p1: null } }).pullRequestFilters).toEqual({
+		p2: { scope: "all", drafts: true, author: "ada" },
+	});
+	resetConfigCache();
+	expect(getConfig().pullRequestFilters).toEqual({
+		p2: { scope: "all", drafts: true, author: "ada" },
+	});
+	for (const value of [
+		[],
+		"x",
+		{ p: { scope: "closed", drafts: true } },
+		{ p: { scope: "all" } },
+	]) {
+		const invalid = { pullRequestFilters: value } as unknown as AppConfigUpdate;
+		expect(() => updateConfig(invalid)).toThrow(
+			"pullRequestFilters must map project ids to pull-request filters or null",
+		);
+	}
+	writeFileSync(
+		join(dataDir, "config.json"),
+		JSON.stringify({
+			pullRequestFilters: { a: { scope: "all", drafts: true }, b: { scope: "x" }, c: 1 },
+		}),
+	);
+	resetConfigCache();
+	expect(getConfig().pullRequestFilters).toEqual({ a: { scope: "all", drafts: true } });
 });
 
 test("an out-of-range subagent limit is rejected before persistence or broadcast", () => {
@@ -640,15 +846,17 @@ test("line-width fields default independently when an older or malformed config 
 			fileLineWidth: 180,
 			chatLineWidthBounded: "yes",
 			fileLineWidthBounded: false,
+			voiceInputEnabled: "no",
 		}),
 	);
 	resetConfigCache();
 
 	expect(getConfig()).toMatchObject({
-		chatLineWidth: 120,
+		chatLineWidth: 80,
 		fileLineWidth: 180,
 		chatLineWidthBounded: true,
 		fileLineWidthBounded: false,
+		voiceInputEnabled: true,
 	});
 });
 
@@ -660,6 +868,7 @@ test("invalid line-width updates are rejected before persistence or broadcast", 
 		{ fileLineWidth: Number.POSITIVE_INFINITY },
 		{ chatLineWidthBounded: "true" },
 		{ fileLineWidthBounded: 1 },
+		{ voiceInputEnabled: "off" },
 	];
 
 	for (const update of invalidUpdates) {
@@ -674,6 +883,60 @@ test("invalid line-width updates are rejected before persistence or broadcast", 
 		expect(published).toEqual([]);
 		expect(existsSync(join(dataDir, "config.json"))).toBe(false);
 	}
+});
+
+test("the question panel height persists a whole percent from 40 to 100 and rejects the rest", () => {
+	expect(updateConfig({ questionPanelHeight: 85 }).questionPanelHeight).toBe(85);
+	for (const questionPanelHeight of [39, 101, 72.5, "60"]) {
+		const before = getConfig();
+		expect(() => updateConfig({ questionPanelHeight } as unknown as AppConfigUpdate)).toThrow(
+			"questionPanelHeight must be a whole number from 40 to 100",
+		);
+		expect(getConfig()).toEqual(before);
+	}
+});
+
+test("an older or malformed config loads the default question panel height", () => {
+	writeFileSync(
+		join(dataDir, "config.json"),
+		JSON.stringify({ ...DEFAULT_CONFIG, questionPanelHeight: 150 }),
+	);
+	resetConfigCache();
+	expect(getConfig().questionPanelHeight).toBe(70);
+
+	const { questionPanelHeight: _omitted, ...older } = DEFAULT_CONFIG;
+	writeFileSync(join(dataDir, "config.json"), JSON.stringify(older));
+	resetConfigCache();
+	expect(getConfig().questionPanelHeight).toBe(70);
+	expect(getConfig()).toEqual(DEFAULT_CONFIG);
+});
+
+test("the old default question panel height 60 becomes 70 once; any other stored height is kept", () => {
+	const stored = (config: Record<string, unknown>) => {
+		writeFileSync(join(dataDir, "config.json"), JSON.stringify(config));
+		resetConfigCache();
+		return getConfig();
+	};
+	const onDisk = () => JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"));
+
+	expect(stored({ ...DEFAULT_CONFIG, questionPanelHeight: 60 }).questionPanelHeight).toBe(70);
+	expect(stored({ ...DEFAULT_CONFIG, questionPanelHeight: 55 }).questionPanelHeight).toBe(55);
+	expect(stored({ ...DEFAULT_CONFIG, questionPanelHeight: 100 }).questionPanelHeight).toBe(100);
+	expect(stored({ theme: "dark" }).questionPanelHeight).toBe(70);
+
+	stored({ ...DEFAULT_CONFIG, questionPanelHeight: 60 });
+	updateConfig({ theme: "acme.dark" });
+	expect(onDisk()).toMatchObject({ questionPanelHeight: 70, configVersion: 1 });
+	expect(getConfig()).not.toHaveProperty("configVersion");
+
+	updateConfig({ questionPanelHeight: 60 });
+	expect(onDisk()).toMatchObject({ questionPanelHeight: 60, configVersion: 1 });
+	resetConfigCache();
+	expect(getConfig().questionPanelHeight).toBe(60);
+	expect(getConfig()).not.toHaveProperty("configVersion");
+	updateConfig({ theme: "acme.light" });
+	resetConfigCache();
+	expect(getConfig().questionPanelHeight).toBe(60);
 });
 
 test("a non-boolean subagents update is rejected before persistence or broadcast", () => {
@@ -802,6 +1065,7 @@ test("loadConfig ignores the old layout settings object", () => {
 	expect(getConfig()).toEqual({
 		...DEFAULT_CONFIG,
 		theme: "acme.persisted",
+		otherAgentSkills: true,
 	});
 });
 
@@ -846,7 +1110,12 @@ test("a custom preset may place every layout tool, the TODO List included", () =
 			visible: true,
 			width: 0.28,
 			groups: [
-				{ id: "custom-right", weight: 1, folded: false, tools: ["specs", "plan", "review"] },
+				{
+					id: "custom-right",
+					weight: 1,
+					folded: false,
+					tools: ["specs", "plan", "context", "resources", "review"],
+				},
 			],
 		},
 	};
@@ -934,6 +1203,35 @@ test("stored favorites and recents survive reload while malformed ones fall back
 	expect(getConfig().favoriteModels.map((m) => m.id)).toEqual(["ok"]);
 });
 
+test("the worktree directory is unset by default, takes a trimmed absolute folder, and clears with null", () => {
+	for (const stored of ["", "  ", "relative/worktrees", "~/worktrees", 7]) {
+		writeFileSync(join(dataDir, "config.json"), JSON.stringify({ worktreeDirectory: stored }));
+		resetConfigCache();
+		expect(getConfig().worktreeDirectory).toBeUndefined();
+	}
+
+	const before = getConfig();
+	for (const invalid of ["", " ", "../worktrees", "~/worktrees", 7 as unknown as string]) {
+		expect(() => updateConfig({ worktreeDirectory: invalid })).toThrow(
+			"worktreeDirectory must be an absolute host folder or null",
+		);
+	}
+	if (process.platform !== "win32") {
+		expect(() => updateConfig({ worktreeDirectory: "C:\\worktrees" })).toThrow(
+			"worktreeDirectory must be",
+		);
+	}
+	expect(getConfig()).toEqual(before);
+
+	const directory = join(dataDir, "nearby-worktrees");
+	expect(updateConfig({ worktreeDirectory: ` ${directory} ` }).worktreeDirectory).toBe(directory);
+	resetConfigCache();
+	expect(getConfig().worktreeDirectory).toBe(directory);
+	expect(updateConfig({ worktreeDirectory: null }).worktreeDirectory).toBeUndefined();
+	resetConfigCache();
+	expect(getConfig().worktreeDirectory).toBeUndefined();
+});
+
 test("the settle idle window defaults to 7 days, accepts null for never, and rejects fractions", () => {
 	expect(DEFAULT_CONFIG.settleIdleDays).toBe(7);
 	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ settleIdleDays: "soon" }));
@@ -951,6 +1249,52 @@ test("the settle idle window defaults to 7 days, accepts null for never, and rej
 	expect(updateConfig({ settleIdleDays: null }).settleIdleDays).toBeNull();
 	resetConfigCache();
 	expect(getConfig().settleIdleDays).toBeNull();
+});
+
+test("settled-removal suggestions are off by default and accept 1 to 365 days", () => {
+	expect(DEFAULT_CONFIG.settledRemovalDays).toBeNull();
+	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ settledRemovalDays: "later" }));
+	resetConfigCache();
+	expect(getConfig().settledRemovalDays).toBeNull();
+
+	expect(() => updateConfig({ settledRemovalDays: 0 })).toThrow(
+		"settledRemovalDays must be a whole number of days from 1 to 365, or null",
+	);
+	expect(() => updateConfig({ settledRemovalDays: 366 })).toThrow("settledRemovalDays must be");
+	expect(updateConfig({ settledRemovalDays: 30 }).settledRemovalDays).toBe(30);
+	expect(updateConfig({ settledRemovalDays: 365 }).settledRemovalDays).toBe(365);
+	resetConfigCache();
+	expect(getConfig().settledRemovalDays).toBe(365);
+});
+
+test("the projects folder defaults to ~/thinkrail, is trimmed, and rejects blank or relative paths", () => {
+	writeFileSync(join(dataDir, "config.json"), JSON.stringify({ projectsFolder: "  " }));
+	resetConfigCache();
+	expect(getConfig().projectsFolder).toBe("~/thinkrail");
+
+	const before = getConfig();
+	expect(() => updateConfig({ projectsFolder: " " })).toThrow("projectsFolder must be");
+	expect(() => updateConfig({ projectsFolder: "code" })).toThrow(
+		"projectsFolder must be an absolute host folder or start with ~/",
+	);
+	if (process.platform !== "win32") {
+		for (const foreign of ["C:\\code", "~\\code", "\\\\host\\share"]) {
+			expect(() => updateConfig({ projectsFolder: foreign })).toThrow("projectsFolder must be");
+		}
+	}
+	expect(() => updateConfig({ projectsFolder: 7 as unknown as string })).toThrow(
+		"projectsFolder must be",
+	);
+	expect(getConfig()).toEqual(before);
+
+	expect(updateConfig({ projectsFolder: " ~/code " }).projectsFolder).toBe("~/code");
+	expect(() =>
+		updateConfig({ projectsFolderNoticeShown: true } as unknown as AppConfigUpdate),
+	).toThrow("Unknown setting: projectsFolderNoticeShown");
+	expect(getConfig().projectsFolderNoticeShown).toBe(false);
+	expect(markProjectsFolderNoticeShown().projectsFolderNoticeShown).toBe(true);
+	resetConfigCache();
+	expect(getConfig().projectsFolder).toBe("~/code");
 });
 
 test("locale defaults to system, keeps an unavailable tag, and rejects non-canonical values", () => {
@@ -1027,6 +1371,10 @@ test("invalid font updates are rejected before persistence or broadcast", () => 
 		],
 		[{ interfaceFont: { family: null } }, "interfaceFont must be a font family"],
 		[{ codeFontSize: 9 }, "codeFontSize must be a whole number from 10 to 24"],
+		[{ terminalFontSize: 9 }, "terminalFontSize must be a whole number from 10 to 24, or null"],
+		[{ terminalFontSize: 25 }, "terminalFontSize must be a whole number from 10 to 24, or null"],
+		[{ terminalFontSize: 13.5 }, "terminalFontSize must be a whole number from 10 to 24, or null"],
+		[{ terminalFontSize: "18" }, "terminalFontSize must be a whole number from 10 to 24, or null"],
 		[{ fontWeightOffset: 25 }, "fontWeightOffset must be a multiple of 10 from -70 to 130"],
 		[{ codeLigatures: "on" }, "codeLigatures must be a boolean"],
 	] as const) {
@@ -1035,4 +1383,68 @@ test("invalid font updates are rejected before persistence or broadcast", () => 
 	expect(getConfig()).toEqual(before);
 	expect(published).toEqual([]);
 	expect(existsSync(join(dataDir, "config.json"))).toBe(false);
+});
+
+test("the terminal size follows the code size by default, round-trips, and clears back with null", () => {
+	expect(getConfig().terminalFontSize).toBeNull();
+	expect(updateConfig({ terminalFontSize: 18 }).terminalFontSize).toBe(18);
+	resetConfigCache();
+	expect(getConfig()).toMatchObject({ codeFontSize: 13, terminalFontSize: 18 });
+
+	expect(updateConfig({ terminalFontSize: null }).terminalFontSize).toBeNull();
+	resetConfigCache();
+	expect(getConfig().terminalFontSize).toBeNull();
+	expect(JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8"))).toMatchObject({
+		terminalFontSize: null,
+	});
+
+	for (const stored of [25, "18", { size: 18 }]) {
+		writeFileSync(
+			join(dataDir, "config.json"),
+			JSON.stringify({ codeFontSize: 15, terminalFontSize: stored }),
+		);
+		resetConfigCache();
+		expect(getConfig()).toMatchObject({ codeFontSize: 15, terminalFontSize: null });
+	}
+});
+
+test("an older client's saves, which never name the terminal size, leave a stored one alone", () => {
+	updateConfig({ terminalFontSize: 20 });
+	updateConfig({ codeFontSize: 16 });
+	updateConfig({ codeLigatures: true, fontWeightOffset: 30 });
+	updateConfig({ codeFontSize: DEFAULT_CONFIG.codeFontSize });
+	expect(getConfig()).toMatchObject({ codeFontSize: 13, terminalFontSize: 20 });
+	resetConfigCache();
+	expect(getConfig()).toMatchObject({ codeFontSize: 13, terminalFontSize: 20 });
+});
+
+test("per-name subagent intents merge against live state, retain unknown names and persist", async () => {
+	updateConfig({ disabledSubagents: ["temporarily-missing"] });
+	const published: AppConfig[] = [];
+	setSettingsPublisher((config) => published.push(config));
+	await Promise.all([
+		Promise.resolve().then(() => setSubagentEnabled("scout", false)),
+		Promise.resolve().then(() => setSubagentEnabled("worker", false)),
+	]);
+	expect(published.map((config) => config.disabledSubagents)).toEqual([
+		["temporarily-missing", "scout"],
+		["temporarily-missing", "scout", "worker"],
+	]);
+	resetConfigCache();
+	expect(getConfig().disabledSubagents).toEqual(["temporarily-missing", "scout", "worker"]);
+	setSubagentEnabled("scout", false);
+	expect(getConfig().disabledSubagents).toEqual(["temporarily-missing", "worker", "scout"]);
+	setSubagentEnabled("worker", true);
+	setSubagentEnabled("unknown-role", false);
+	expect(getConfig().disabledSubagents).toEqual(["temporarily-missing", "scout", "unknown-role"]);
+});
+
+test("failed per-name persistence leaves the live cache and publisher unchanged", () => {
+	const before = getConfig();
+	const published: AppConfig[] = [];
+	setSettingsPublisher((config) => published.push(config));
+	mkdirSync(join(dataDir, "config.json"));
+	expect(() => setSubagentEnabled("scout", false)).toThrow();
+	expect(getConfig()).toBe(before);
+	expect(published).toEqual([]);
 });

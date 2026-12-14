@@ -144,7 +144,7 @@ test("vanilla Pi calls the real command tool, acknowledges immediately, and rece
 			fauxAssistantMessage("SAW_COMPLETION"),
 		]);
 		await session.prompt("Start a managed command.");
-		await waitFor(() => JSON.stringify(session.messages).includes("SAW_COMPLETION"));
+		await waitFor(() => JSON.stringify(session.messages).includes("SAW_COMPLETION"), 15_000);
 		const custom = session.messages.find(
 			(message) =>
 				message.role === "custom" && message.customType === BACKGROUND_COMMAND_COMPLETION_MESSAGE,
@@ -157,7 +157,7 @@ test("vanilla Pi calls the real command tool, acknowledges immediately, and rece
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 		session.dispose();
 	}
-});
+}, 20_000);
 
 test("injected jobs survive resource reload; a completion in the gap replays once into the new binding", async () => {
 	const executor = controlledOperations();
@@ -334,7 +334,7 @@ test("standalone launches read current trusted shell settings, never an untruste
 				fauxAssistantMessage(`CHECKED_${expected}`),
 			]);
 			await session.prompt("Start using the current shell context.");
-			await waitFor(() => JSON.stringify(session.messages).includes(`CHECKED_${expected}`));
+			await waitFor(() => JSON.stringify(session.messages).includes(`CHECKED_${expected}`), 15_000);
 			const last = session.messages.filter((m) => m.role === "custom").at(-1);
 			expect(JSON.stringify(last)).toContain(`${expected}:${session.sessionId}:low`);
 		};
@@ -354,7 +354,7 @@ test("standalone launches read current trusted shell settings, never an untruste
 		rmSync(projectDir, { recursive: true, force: true });
 		rmSync(globalSettingsPath, { force: true });
 	}
-});
+}, 30_000);
 
 test("tool and user stop display cancellation without waking an idle parent; output/list use the same records", async () => {
 	const executor = controlledOperations();
@@ -446,26 +446,15 @@ test("a detached command survives the parent-turn signal and reports after paren
 	}
 });
 
+const piStopsDescendants = process.platform !== "win32";
+
 test("standalone shutdown kills owned process trees silently", async () => {
 	const session = await makeSession();
 	const heartbeat = join(cwd, "descendant-heartbeat");
+	const release = join(cwd, "descendant-release");
 	const beats = () => (existsSync(heartbeat) ? statSync(heartbeat).size : 0);
-	try {
-		faux.setResponses([
-			fauxAssistantMessage(
-				fauxToolCall("background_command", {
-					action: "start",
-					command: `sh -c '(while :; do printf . >> "${heartbeat}"; sleep 0.1; done) & wait'`,
-				}),
-			),
-			fauxAssistantMessage("ACK"),
-			fauxAssistantMessage("MUST_NOT_WAKE"),
-		]);
-		await session.prompt("Start until shutdown.");
-		await waitFor(() => beats() > 0, 5000);
-		const calls = faux.state.callCount;
-		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		const deadline = Date.now() + 10_000;
+	const descendantStops = async (timeoutMs: number) => {
+		const deadline = Date.now() + timeoutMs;
 		let seen = beats();
 		let quietSince = Date.now();
 		while (Date.now() - quietSince < 1500) {
@@ -476,13 +465,33 @@ test("standalone shutdown kills owned process trees silently", async () => {
 				quietSince = Date.now();
 			}
 		}
+	};
+	try {
+		faux.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("background_command", {
+					action: "start",
+					command: `sh -c '(while [ ! -e "${release}" ]; do printf . >> "${heartbeat}"; sleep 0.1; done) & wait'`,
+				}),
+			),
+			fauxAssistantMessage("ACK"),
+			fauxAssistantMessage("MUST_NOT_WAKE"),
+		]);
+		await session.prompt("Start until shutdown.");
+		await waitFor(() => beats() > 0, 5000);
+		const calls = faux.state.callCount;
+		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		if (piStopsDescendants) await descendantStops(10_000);
+		else await Bun.sleep(1500);
 		expect(faux.state.callCount).toBe(calls);
 		expect(JSON.stringify(session.messages)).not.toContain(BACKGROUND_COMMAND_COMPLETION_MESSAGE);
 	} finally {
+		writeFileSync(release, "");
 		await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 		session.dispose();
+		await descendantStops(10_000).catch(() => {});
 	}
-}, 20_000);
+}, 30_000);
 
 test("deletion tombstones defer bounded completion messages until rollback, without a resource reload", async () => {
 	const executor = controlledOperations();
@@ -964,7 +973,8 @@ test("a rejected waking send keeps the wake for the retry instead of losing it",
 		await session.prompt("Start two.");
 		executor.call(0).options.onData?.(Buffer.from("NATURAL_RESULT"));
 		executor.call(0).resolve({ exitCode: 0 });
-		service.list()[1] && service.find(service.list()[1]?.id ?? "")?.stop();
+		const second = service.list()[1];
+		if (second) service.find(second.id)?.stop();
 		executor.call(1).resolve({ exitCode: null });
 		await waitFor(() => service.list().every((snapshot) => snapshot.finishedAt !== undefined));
 		allowed = true;

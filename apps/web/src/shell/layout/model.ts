@@ -4,6 +4,7 @@ import {
 	changesTabName,
 	chatDisplayName,
 	diffTabName,
+	isMessageKey,
 	isPreviewCompatibleTabKind,
 	type LayoutAttention,
 	layoutResourceIdentity,
@@ -12,6 +13,7 @@ import {
 	randomId,
 	readLayoutNavigationClock,
 	readLayoutSelection,
+	resourceTabName,
 	terminalName,
 } from "../../lib";
 import type {
@@ -82,6 +84,9 @@ export const LAYOUT_TOOLS: readonly LayoutToolId[] = [
 	"files",
 	"review",
 	"plan",
+	"artifacts",
+	"context",
+	"resources",
 ];
 
 export const LAYOUT_TOOL_DEFAULT_SIDES: Record<LayoutToolId, LayoutSide> = {
@@ -90,6 +95,9 @@ export const LAYOUT_TOOL_DEFAULT_SIDES: Record<LayoutToolId, LayoutSide> = {
 	files: "right",
 	review: "right",
 	plan: "right",
+	artifacts: "right",
+	context: "right",
+	resources: "right",
 };
 
 const LAYOUT_TOOL_NAMES: Record<LayoutToolId, string> = {
@@ -98,6 +106,9 @@ const LAYOUT_TOOL_NAMES: Record<LayoutToolId, string> = {
 	files: "Files",
 	review: "Review",
 	plan: "TODO List",
+	artifacts: "Artifacts",
+	context: "Context",
+	resources: "Resources",
 };
 
 const LAYOUT_TOOL_NAME_KEYS = {
@@ -106,6 +117,9 @@ const LAYOUT_TOOL_NAME_KEYS = {
 	files: "workbench.tool.files",
 	review: "workbench.tool.review",
 	plan: "workbench.tool.plan",
+	artifacts: "workbench.tool.artifacts",
+	context: "workbench.tool.context",
+	resources: "workbench.tool.resources",
 } as const satisfies Record<LayoutToolId, MessageKey>;
 
 export type ChatFirstPrompts = Readonly<Record<string, string>>;
@@ -130,8 +144,12 @@ export function layoutTabName(
 			return tab.before === undefined ? diffTabName(t, tab.scope, tab.path) : tab.name;
 		case "document":
 			return planDocumentName(t, chatDisplayName(t, tab.name, chatFirstPrompts[tab.sourceId]));
+		case "extension":
+			return tab.name || (isMessageKey(tab.titleKey) ? t(tab.titleKey) : tab.panel);
 		case "file":
 			return tab.name;
+		case "resource":
+			return resourceTabName(t, tab);
 	}
 }
 
@@ -439,7 +457,7 @@ function replacePlacedCenterTab(
 			changed = true;
 			return { ...group, tabs: group.tabs.with(index, replacement) };
 		});
-		return changed ? ({ ...region, groups } as T) : region;
+		return changed ? { ...region, groups } : region;
 	};
 	const left = replaceInAuxiliary(document.left);
 	const right = replaceInAuxiliary(document.right);
@@ -694,7 +712,9 @@ export function moveTabToGroup(
 		movingTab.kind === "diff" ||
 		movingTab.kind === "changes" ||
 		movingTab.kind === "chat" ||
-		movingTab.kind === "document"
+		movingTab.kind === "document" ||
+		movingTab.kind === "extension" ||
+		movingTab.kind === "resource"
 	) {
 		return { reason: t("workbench.layout.destinationGroupMissing") };
 	}
@@ -901,11 +921,10 @@ export function setBottomVisibility(
 
 const TOOL_RESTORE_ORDER = LAYOUT_TOOLS;
 
-export function hideSide(
+function centerRecoveryFocus(
 	document: WorkspaceLayoutDocument,
-	side: LayoutSide,
 	attention: LayoutAttention,
-): LayoutMutationResult {
+): Omit<LayoutMutationResult, "document"> {
 	const center =
 		findCenterGroup(document.center, attention.lastFocusedCenterGroupId) ??
 		findCenterGroup(document.center, primaryCenterGroupId(document));
@@ -913,9 +932,19 @@ export function hideSide(
 		center?.tabs.find((tab) => tab.id === readLayoutSelection(attention, center.id)) ??
 		center?.tabs[0];
 	return {
-		document: setSideVisibility(document, side, false),
 		...(center ? { focusGroupId: center.id, focusOnlyIfLost: true } : {}),
 		...(selected ? { focusTabId: selected.id } : {}),
+	};
+}
+
+export function hideSide(
+	document: WorkspaceLayoutDocument,
+	side: LayoutSide,
+	attention: LayoutAttention,
+): LayoutMutationResult {
+	return {
+		document: setSideVisibility(document, side, false),
+		...centerRecoveryFocus(document, attention),
 	};
 }
 
@@ -923,17 +952,92 @@ export function hideBottom(
 	document: WorkspaceLayoutDocument,
 	attention: LayoutAttention,
 ): LayoutMutationResult {
-	const center =
-		findCenterGroup(document.center, attention.lastFocusedCenterGroupId) ??
-		findCenterGroup(document.center, primaryCenterGroupId(document));
-	const selected =
-		center?.tabs.find((tab) => tab.id === readLayoutSelection(attention, center.id)) ??
-		center?.tabs[0];
 	return {
 		document: setBottomVisibility(document, false),
-		...(center ? { focusGroupId: center.id, focusOnlyIfLost: true } : {}),
-		...(selected ? { focusTabId: selected.id } : {}),
+		...centerRecoveryFocus(document, attention),
 	};
+}
+
+const AUXILIARY_REGIONS: readonly LayoutAuxiliaryRegion[] = ["left", "right", "bottom"];
+
+interface AuxiliaryRegionShape {
+	readonly visible: boolean;
+	readonly groups: readonly { readonly folded: boolean }[];
+}
+
+type AuxiliaryRegionsShape = Readonly<Record<LayoutAuxiliaryRegion, AuxiliaryRegionShape>>;
+
+export function isAuxiliaryRegionShown(region: AuxiliaryRegionShape): boolean {
+	return region.visible && region.groups.some((group) => !group.folded);
+}
+
+export function shownAuxiliaryRegions(layout: AuxiliaryRegionsShape): LayoutAuxiliaryRegion[] {
+	return AUXILIARY_REGIONS.filter((region) => isAuxiliaryRegionShown(layout[region]));
+}
+
+const NO_PANELS: readonly LayoutAuxiliaryRegion[] = [];
+
+export function keptPanelsToRestore(
+	remembered: readonly LayoutAuxiliaryRegion[],
+	frame: AuxiliaryRegionsShape,
+): readonly LayoutAuxiliaryRegion[] {
+	return remembered.length > 0 && shownAuxiliaryRegions(frame).length > 0 ? NO_PANELS : remembered;
+}
+
+export interface AuxiliaryPanelsResult extends LayoutMutationResult {
+	panelsToRestore: readonly LayoutAuxiliaryRegion[];
+	select: readonly { location: LayoutGroupLocation; tabId: string }[];
+}
+
+export function hideAuxiliaryPanels(
+	document: WorkspaceLayoutDocument,
+	attention: LayoutAttention,
+	remembered: readonly LayoutAuxiliaryRegion[],
+): AuxiliaryPanelsResult | null {
+	const shown = shownAuxiliaryRegions(document);
+	if (shown.length === 0) return null;
+	const hidden = shown.reduce(
+		(next, region) =>
+			region === "bottom"
+				? setBottomVisibility(next, false)
+				: setSideVisibility(next, region, false),
+		document,
+	);
+	return {
+		document: hidden,
+		...centerRecoveryFocus(document, attention),
+		panelsToRestore: AUXILIARY_REGIONS.filter(
+			(region) => shown.includes(region) || remembered.includes(region),
+		),
+		select: [],
+	};
+}
+
+export function toggleAuxiliaryPanels(
+	document: WorkspaceLayoutDocument,
+	attention: LayoutAttention,
+	remembered: readonly LayoutAuxiliaryRegion[],
+	maxSideGroups: number,
+	maxBottomGroups: number,
+): AuxiliaryPanelsResult | null {
+	const hidden = hideAuxiliaryPanels(document, attention, remembered);
+	if (hidden) return hidden;
+	const restore: readonly LayoutAuxiliaryRegion[] =
+		remembered.length > 0 ? remembered : ["left", "right"];
+	let next = document;
+	const select: { location: LayoutGroupLocation; tabId: string }[] = [];
+	for (const region of AUXILIARY_REGIONS) {
+		if (!restore.includes(region)) continue;
+		const shown =
+			region === "bottom"
+				? showBottom(next, maxSideGroups, maxBottomGroups, attention)
+				: showSide(next, region, maxSideGroups, attention);
+		if (isLayoutUnavailable(shown)) continue;
+		next = shown.document;
+		const location = shown.focusTabId ? findTabLocation(next, shown.focusTabId) : null;
+		if (location && shown.focusTabId) select.push({ location, tabId: shown.focusTabId });
+	}
+	return next === document ? null : { document: next, panelsToRestore: NO_PANELS, select };
 }
 
 export function canShowSide(document: WorkspaceLayoutDocument, side: LayoutSide): boolean {
@@ -1045,6 +1149,36 @@ export function showSide(
 	return tool ? revealTool(document, tool, maxSideGroups) : { document };
 }
 
+export function revealPlacedTab(
+	document: WorkspaceLayoutDocument,
+	tabId: string,
+): LayoutMutationResult | null {
+	const location = findTabLocation(document, tabId);
+	if (!location) return null;
+	if (location.area === "center") {
+		return { document, focusGroupId: location.groupId, focusTabId: tabId };
+	}
+	const region = document[location.area];
+	const group = region.groups.find((candidate) => candidate.id === location.groupId);
+	const changed = !region.visible || group?.folded === true;
+	return {
+		document: changed
+			? {
+					...document,
+					[location.area]: {
+						...region,
+						visible: true,
+						groups: region.groups.map((candidate) =>
+							candidate.id === location.groupId ? { ...candidate, folded: false } : candidate,
+						),
+					},
+				}
+			: document,
+		focusGroupId: location.groupId,
+		focusTabId: tabId,
+	};
+}
+
 export function revealTool(
 	document: WorkspaceLayoutDocument,
 	tool: LayoutToolId,
@@ -1055,25 +1189,7 @@ export function revealTool(
 	const placedTab = resolvePlacedResource(document, requestedTab).placed;
 	const existing = placedTab ? findTabLocation(document, placedTab.id) : null;
 	if (placedTab && existing && existing.area !== "center") {
-		const region = document[existing.area];
-		const group = region.groups.find((candidate) => candidate.id === existing.groupId);
-		const changed = !region.visible || group?.folded === true;
-		return {
-			document: changed
-				? {
-						...document,
-						[existing.area]: {
-							...region,
-							visible: true,
-							groups: region.groups.map((candidate) =>
-								candidate.id === existing.groupId ? { ...candidate, folded: false } : candidate,
-							),
-						},
-					}
-				: document,
-			focusGroupId: existing.groupId,
-			focusTabId: placedTab.id,
-		};
+		return revealPlacedTab(document, placedTab.id) ?? { document };
 	}
 	const restore = document.toolRestoreTargets[tool];
 	const region: LayoutAuxiliaryRegion = restore?.region ?? LAYOUT_TOOL_DEFAULT_SIDES[tool];
@@ -1214,17 +1330,18 @@ export function closePlacedResource(
 	return placed ? closeLayoutTab(document, placed.id) : { document };
 }
 
+export function layoutTabSessionId(tab: LayoutTab): string | null {
+	if (tab.kind === "chat" || tab.kind === "resource") return tab.sessionId;
+	return tab.kind === "document" && tab.documentKind === "todo-plan" ? tab.sourceId : null;
+}
+
 export function removeSessionLayoutTabs(
 	document: WorkspaceLayoutDocument,
 	sessionId: string,
 ): WorkspaceLayoutDocument {
 	const ids = collectAllGroups(document)
 		.flatMap((group) => group.tabs)
-		.filter(
-			(tab) =>
-				(tab.kind === "chat" && tab.sessionId === sessionId) ||
-				(tab.kind === "document" && tab.documentKind === "todo-plan" && tab.sourceId === sessionId),
-		)
+		.filter((tab) => layoutTabSessionId(tab) === sessionId)
 		.map((tab) => tab.id);
 	return ids.reduce(removeTabEverywhere, document);
 }

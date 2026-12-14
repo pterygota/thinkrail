@@ -47,7 +47,8 @@
             pkgs.ripgrep
             pkgs.pkg-config
             bunTools
-          ];
+          ]
+          ++ packages.desktopTools;
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath packages.desktopLibraries;
           PLAYWRIGHT_BROWSERS_PATH = import ./nix/browsers.nix { inherit pkgs; };
           PLAYWRIGHT_HOST_PLATFORM_OVERRIDE = "ubuntu-24.04";
@@ -93,8 +94,7 @@
           export HOME="$TMPDIR/home"
           mkdir -p "$HOME"
           test "$(${bun}/bin/bun --version)" = '${bunVersion}'
-          test "$("$ELECTROBUN_HUTCH_BINARY" --version)" = '0.28.2'
-          test "$("$COTTONTAIL_BINARY" -e 'console.log(1)')" = '1'
+          test "$("$ELECTROBUN_HUTCH_BINARY" --version)" = '${packages.toolchain.hutch.version}'
           touch $out
         '';
         desktop = pkgs.runCommand "thinkrail-desktop-check" { nativeBuildInputs = [ pkgs.jq ]; } ''

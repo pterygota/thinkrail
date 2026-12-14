@@ -1,6 +1,4 @@
-import { RiFullscreenLine as Maximize2 } from "@remixicon/react";
 import { useT } from "@thinkrail/locales/react";
-import { IconButton } from "@thinkrail/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@thinkrail/ui/dialog";
 import { fontsLoaded, resolveFont, watchFont } from "@thinkrail/ui/fonts";
 import { onThemeSwap } from "@thinkrail/ui/theme";
@@ -29,7 +27,7 @@ export function MermaidView({
 			generation = generation + 1;
 			const current = generation;
 			const stale = () => cancelled || current !== generation;
-			fontsLoaded(resolveFont("tr-code-block"))
+			void fontsLoaded(resolveFont("tr-code-block"))
 				.then(() => (stale() ? null : renderMermaid(source)))
 				.then((res) => {
 					if (res === null || stale()) return;
@@ -75,25 +73,17 @@ export function MermaidView({
 		);
 	}
 	return (
-		<div className="relative">
-			<div
-				data-testid="mermaid-svg"
-				className="overflow-auto [&_svg]:h-auto [&_svg]:max-w-full"
-				dangerouslySetInnerHTML={{ __html: svg }}
-			/>
-			<IconButton
-				icon={Maximize2}
-				label={t("visualize.mermaid.fullScreenLabel")}
-				tooltip={t("visualize.mermaid.fullScreen")}
-				variant="outline"
-				data-testid="mermaid-fullscreen"
-				onClick={() => setOpen(true)}
-				className="absolute top-4 right-4"
+		<div>
+			<PanZoomView
+				svg={svg}
+				inline
+				{...(title ? { label: title } : {})}
+				onFullscreen={() => setOpen(true)}
 			/>
 			<Dialog open={open} onOpenChange={setOpen}>
 				<DialogContent
 					data-testid="mermaid-fullscreen-dialog"
-					className="flex h-[90vh] w-[95vw] max-w-[95vw] flex-col gap-8"
+					className="h-[90vh] w-[95vw] max-w-[95vw] gap-8"
 				>
 					<DialogHeader>
 						<DialogTitle>{title || t("visualize.mermaid.dialogTitle")}</DialogTitle>

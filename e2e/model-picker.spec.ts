@@ -1,6 +1,12 @@
 import { expect, type Page, test } from "@playwright/test";
 import type { AppConfig, ThinkingLevel } from "@thinkrail/contracts";
-import { expandModelGroup, openWorkspaceChat } from "./fixtures/app";
+import {
+	closeSettings,
+	expandModelGroup,
+	keepComposerFull,
+	openWorkspaceChat,
+	revealModelGroups,
+} from "./fixtures/app";
 import { connectCentral, openProviders, waitForCentralState } from "./fixtures/jbcentral";
 import { shot } from "./fixtures/screenshots";
 import { E2eWire } from "./fixtures/wire";
@@ -40,19 +46,20 @@ async function connectFixtureProvider(page: Page): Promise<void> {
 	await waitForCentralState(page, "supported");
 	await connectCentral(page);
 	await waitForCentralState(page, "configured");
-	await page.keyboard.press("Escape");
+	await closeSettings(page);
 }
 
 async function disconnectFixtureProvider(page: Page): Promise<void> {
 	await openProviders(page);
 	await page.getByTestId("jetbrains-disconnect").click();
 	await waitForCentralState(page, "supported");
-	await page.keyboard.press("Escape");
+	await closeSettings(page);
 }
 
 test("the composer pill stars a favorite, records it as recent, and saves the pair as default", async ({
 	page,
 }) => {
+	await keepComposerFull(page);
 	const workspace = await openWorkspaceChat(page);
 	const before = await readConfig(page);
 
@@ -61,6 +68,13 @@ test("the composer pill stars a favorite, records it as recent, and saves the pa
 		await openFreshChat(page);
 		const pill = page.getByTestId("model-selector").last();
 		await pill.click();
+		await expect(
+			page.getByRole("combobox", {
+				name: "Search models… (append a level: opus high)",
+				exact: true,
+			}),
+		).toBeVisible();
+		await revealModelGroups(page);
 		// Provider groups start collapsed unless they hold the chat's current model.
 		await expandModelGroup(page, "e2e-central");
 		const option = page.locator(CENTRAL_OPTION).first();
@@ -79,16 +93,19 @@ test("the composer pill stars a favorite, records it as recent, and saves the pa
 			.poll(async () => (await readConfig(page)).favoriteModels.map((m) => m.id))
 			.toEqual(["e2e-central-model"]);
 		await expect(page.locator("[cmdk-group-heading]", { hasText: "Pinned" })).toBeVisible();
-		await expect(page.getByTestId("model-show-all")).toBeVisible();
-
 		await option.click();
+		await expect(pill).toContainText("Synthetic JetBrains AI model");
+		await page.keyboard.press("Escape");
+		await pill.click();
+		await expect(page.getByTestId("model-show-all")).toBeVisible();
+		await expect(option).toHaveAttribute("aria-selected", "true");
+
 		await expect(page.getByTestId("thinking-section")).toContainText(
 			"Synthetic JetBrains AI model",
 		);
-		await expect(pill).toContainText("Synthetic JetBrains AI model");
 		await expect
-			.poll(async () => (await readConfig(page)).recentModels.map((m) => m.id))
-			.toEqual(["e2e-central-model"]);
+			.poll(async () => (await readConfig(page)).recentModels[0]?.id)
+			.toBe("e2e-central-model");
 
 		const high = page.locator('[data-testid="thinking-option"][data-level="high"]');
 		await expect(high).toBeVisible();
@@ -163,8 +180,15 @@ test("/model opens the picker with the typed search instead of sending a message
 	await input.press("Enter");
 	await expect(page.locator("[cmdk-input]")).toHaveValue("synthetic");
 	await expect(input).toHaveValue("");
+	const composer = page.getByTestId("chat-composer");
+	await expect(composer).toHaveAttribute("data-collapsed", "false");
+	const trigger = await page.getByTestId("model-selector").boundingBox();
+	const picker = await page.locator("[cmdk-input]").boundingBox();
+	if (!trigger || !picker) throw new Error("the picker and its trigger were not measurable");
+	expect(Math.abs(picker.x - trigger.x)).toBeLessThan(40);
 	await page.keyboard.press("Escape");
 	await expect(page.locator("[cmdk-input]")).toHaveCount(0);
+	await expect(composer).toHaveAttribute("data-collapsed", "true");
 });
 
 test("the new-workspace dialog follows the host default until a model is picked explicitly", async ({

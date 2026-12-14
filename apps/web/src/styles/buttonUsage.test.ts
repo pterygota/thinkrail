@@ -139,15 +139,9 @@ const SPECIALIZED: Exception[] = [
 		reason: "question pager tabs (role=tab) of the ask-user-question card",
 	},
 	{
-		file: "panels/SettingsDialog.tsx",
+		file: "panels/SettingsTabs.tsx",
 		contains: "data-testid={`settings-nav-",
 		reason: "Settings section navigation tabs with a persistent selected state",
-	},
-	{
-		file: "panels/SettingsSwitch.tsx",
-		contains: 'role="switch"',
-		reason:
-			"a switch (role=switch), not a button; consolidation with packages/ui Switch is tracked separately (audit F-04)",
 	},
 	{
 		file: "panels/TemplatesSettings.tsx",
@@ -193,5 +187,11 @@ const OVERRIDES: Exception[] = [
 		contains: 'data-testid="chat-abort"',
 		reason:
 			"container-query collapse: below @md its label hides and Stop becomes the 24px icon-only square beside the history IconButton",
+	},
+	{
+		file: "chat/resources/ResourcesRoster.tsx",
+		contains: 'data-testid="resources-stop-all"',
+		reason:
+			"Stop all rests neutral in the calm Resources lists and turns destructive only on hover, focus or press; no tone expresses hover-only danger",
 	},
 ];

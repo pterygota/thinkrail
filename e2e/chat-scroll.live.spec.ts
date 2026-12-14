@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 import { hideAuxiliaryWorkbench, openWorkspaceChat, waitForAgentSettled } from "./fixtures/app";
-import { moveMouseToChatViewport, readChatScrollGeometry } from "./fixtures/chatScroll";
+import {
+	moveMouseToChatViewport,
+	readChatScrollGeometry,
+	readChatViewportIntersection,
+} from "./fixtures/chatScroll";
 
 async function openChatAndSend(
 	page: import("@playwright/test").Page,
@@ -18,10 +22,9 @@ test("the reading band keeps a finished answer still when the agent settles", {
 	await openWorkspaceChat(page);
 	await page.setViewportSize({ width: 1100, height: 800 });
 	await hideAuxiliaryWorkbench(page);
-	const statusSlot = page.getByTestId("chat-status-slot");
 	const composer = page.getByTestId("chat-composer");
-	await expect(statusSlot).toHaveAttribute("data-active", "false");
-	const idleStatusHeight = (await statusSlot.boundingBox())?.height;
+	await expect(page.getByTestId("chat-status-slot")).toHaveCount(0);
+	await expect(composer).toHaveAttribute("data-collapsed", "true");
 	const idleComposerTop = (await composer.boundingBox())?.y;
 	await page
 		.getByTestId("chat-input")
@@ -35,8 +38,8 @@ test("the reading band keeps a finished answer still when the agent settles", {
 	await expect(chatScroll).toHaveAttribute("data-latest-edge", "bottom");
 	await expect(chatScroll).toHaveAttribute("data-follow-state", "following");
 	await expect(chatScroll).toHaveAttribute("data-streaming", "true");
-	await expect(statusSlot).toHaveAttribute("data-active", "true");
-	expect((await statusSlot.boundingBox())?.height).toBe(idleStatusHeight);
+	await expect(composer).toHaveAttribute("data-collapsed", "true");
+	await expect(page.getByTestId("composer-island-status")).toHaveAttribute("data-kind", "live");
 	expect((await composer.boundingBox())?.y).toBe(idleComposerTop);
 	await expect(page.getByTestId("chat-stream-runway")).toHaveAttribute("data-active", "true");
 	await chatScroll.evaluate((root) => {
@@ -77,8 +80,7 @@ test("the reading band keeps a finished answer still when the agent settles", {
 	await expect(chatScroll).toHaveAttribute("data-streaming", "false", { timeout: 90_000 });
 	await page.waitForTimeout(1_500);
 
-	await expect(statusSlot).toHaveAttribute("data-active", "false");
-	expect((await statusSlot.boundingBox())?.height).toBe(idleStatusHeight);
+	await expect(page.getByTestId("stream-indicator")).toHaveCount(0);
 	expect((await composer.boundingBox())?.y).toBe(idleComposerTop);
 	await expect(chatScroll).toHaveAttribute("data-follow-state", "following");
 	expect((await readChatScrollGeometry(chatScroll)).distanceFromEnd).toBeLessThanOrEqual(1);
@@ -174,7 +176,7 @@ test("a reader who scrolls away while the answer streams stays put when the agen
 	expect(Math.abs(settledTop - anchor.top)).toBeLessThanOrEqual(2);
 });
 
-test("answering a question card while following keeps the text above it still", {
+test("choosing in a docked question keeps the transcript still and answering lands on the latest edge", {
 	tag: "@agent",
 }, async ({ page }) => {
 	test.setTimeout(150_000);
@@ -198,9 +200,9 @@ test("answering a question card while following keeps the text above it still", 
 	await chatScroll.evaluate((root) => {
 		const scroller = root.querySelector<HTMLElement>("[data-virtuoso-scroller]");
 		const cardRow = root
-			.querySelector('[data-testid="ask-user-question"][data-tone="active"]')
+			.querySelector('[data-testid="ask-user-question"][data-tone="docked"]')
 			?.closest<HTMLElement>("[data-chat-row-id]");
-		if (!scroller || !cardRow) throw new Error("missing scroller or question row");
+		if (!scroller || !cardRow) throw new Error("missing scroller or docked question row");
 		const rows = [...root.querySelectorAll<HTMLElement>("[data-chat-row-id]")];
 		const above = rows[rows.indexOf(cardRow) - 1];
 		if (!above) throw new Error("no row above the question card");
@@ -225,6 +227,13 @@ test("answering a question card while following keeps the text above it still", 
 		requestAnimationFrame(() => channel.port2.postMessage(0));
 		state.__answerSamples = samples;
 	});
+	await expect
+		.poll(() =>
+			page.evaluate(
+				() => (window as unknown as { __answerSamples: unknown[] }).__answerSamples.length,
+			),
+		)
+		.toBeGreaterThan(5);
 	await card.getByTestId("ask-option").first().click();
 	await page.evaluate(() => {
 		(window as unknown as { __answerSubmitted: boolean }).__answerSubmitted = true;
@@ -242,16 +251,21 @@ test("answering a question card while following keeps the text above it still", 
 				}
 			).__answerSamples,
 	);
-	const beforeSubmit = samples.filter((sample) => !sample.submitted).at(-1)?.top;
-	const afterSubmit = samples.filter((sample) => sample.submitted);
-	expect(beforeSubmit).not.toBeNull();
-	expect(beforeSubmit).not.toBeUndefined();
-	expect(afterSubmit.length).toBeGreaterThan(20);
-	for (const sample of afterSubmit) {
+	const beforeSubmit = samples.filter((sample) => !sample.submitted);
+	const resting = beforeSubmit[0]?.top;
+	expect(beforeSubmit.length).toBeGreaterThan(5);
+	expect(resting).not.toBeNull();
+	expect(resting).not.toBeUndefined();
+	for (const sample of beforeSubmit) {
 		expect(sample.top).not.toBeNull();
-		expect(Math.abs((sample.top ?? 0) - (beforeSubmit ?? 0))).toBeLessThanOrEqual(2);
+		expect(Math.abs((sample.top ?? 0) - (resting ?? 0))).toBeLessThanOrEqual(2);
 	}
+	await expect(page.getByTestId("chat-dock")).toBeEmpty();
 	await expect(chatScroll).toHaveAttribute("data-follow-state", "following");
+	const receipt = page.locator('[data-testid="ask-user-question"][data-tone="answered"]').first();
+	await expect
+		.poll(async () => (await readChatViewportIntersection(receipt)).intersects)
+		.toBe(true);
 });
 
 test("the outer activity run reveals a thinking subtree that owns its following tools", {

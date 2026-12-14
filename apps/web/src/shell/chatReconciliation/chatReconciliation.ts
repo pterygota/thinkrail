@@ -10,6 +10,7 @@ import {
 	isConnectedGeneration,
 	layoutOpenOptionsForNavigation,
 	selectAttentionCenterTab,
+	selectComposerFocusRequestStale,
 	selectCurrentRouteChatTarget,
 	selectWorkspaceSessionIds,
 	shouldAdvanceAcceptedNavigation,
@@ -22,6 +23,7 @@ import {
 	findPlacedResource,
 	findTabLocation,
 	type LayoutCenterTab,
+	layoutTabSessionId,
 	removeSessionLayoutTabs,
 	selectTab,
 	type WorkspaceLayoutDocument,
@@ -31,17 +33,75 @@ import { commitWorkspaceLayout } from "../layoutState";
 const sessionHydration = new Map<string, Promise<boolean>>();
 const AUTO_OPEN_CHAT_LIMIT = 4;
 
-let autoOpenAttemptGeneration = 0;
-const autoOpenAttemptedWorkspaceIds = new Set<string>();
+interface AutoOpenAttempt {
+	connectionGeneration: number;
+	spent: boolean;
+}
 
-function claimAutoOpenAttempt(workspaceId: string, connectionGeneration: number): boolean {
-	if (connectionGeneration !== autoOpenAttemptGeneration) {
-		autoOpenAttemptGeneration = connectionGeneration;
-		autoOpenAttemptedWorkspaceIds.clear();
+interface AutoOpenEntry {
+	attempt: AutoOpenAttempt | null;
+	navigation: CenterNavigationStamp | null;
+	previouslyPlaced: Set<string>;
+}
+
+const autoOpenEntries = new Map<string, AutoOpenEntry>();
+
+function placedChatSessionIds(document: WorkspaceLayoutDocument | undefined): Set<string> {
+	return new Set(
+		document
+			? collectAllGroups(document)
+					.flatMap((group) => group.tabs)
+					.filter((tab) => tab.kind === "chat")
+					.map((tab) => tab.sessionId)
+			: [],
+	);
+}
+
+function hasResourcePlacement(document: WorkspaceLayoutDocument | undefined): boolean {
+	return document
+		? collectAllGroups(document).some((group) => group.tabs.some((tab) => tab.kind === "resource"))
+		: false;
+}
+
+function rememberPlacedChats(
+	workspaceId: string,
+	document: WorkspaceLayoutDocument,
+): AutoOpenEntry {
+	let entry = autoOpenEntries.get(workspaceId);
+	if (!entry) {
+		entry = {
+			attempt: null,
+			navigation: captureCenterNavigation(useAppStore.getState(), workspaceId),
+			previouslyPlaced: new Set(),
+		};
+		autoOpenEntries.set(workspaceId, entry);
 	}
-	if (autoOpenAttemptedWorkspaceIds.has(workspaceId)) return false;
-	autoOpenAttemptedWorkspaceIds.add(workspaceId);
-	return true;
+	for (const sessionId of placedChatSessionIds(document)) entry.previouslyPlaced.add(sessionId);
+	return entry;
+}
+
+function claimAutoOpenAttempt(
+	entry: AutoOpenEntry,
+	connectionGeneration: number,
+): AutoOpenAttempt | null {
+	const previous = entry.attempt;
+	if (previous && (previous.spent || previous.connectionGeneration === connectionGeneration)) {
+		return null;
+	}
+	const attempt = { connectionGeneration, spent: false };
+	entry.attempt = attempt;
+	return attempt;
+}
+
+function sessionPlacement(
+	document: WorkspaceLayoutDocument | undefined,
+	sessionId: string,
+): "chat" | "resource" | null {
+	const tabs = document ? collectAllGroups(document).flatMap((group) => group.tabs) : [];
+	if (tabs.some((tab) => tab.kind === "chat" && tab.sessionId === sessionId)) return "chat";
+	return tabs.some((tab) => tab.kind === "resource" && tab.sessionId === sessionId)
+		? "resource"
+		: null;
 }
 
 export function hydrateChatResource(workspaceId: string, sessionId: string): Promise<boolean> {
@@ -69,32 +129,25 @@ export function hydrateChatResource(workspaceId: string, sessionId: string): Pro
 				return hydrateChatResource(workspaceId, sessionId);
 			}
 			if (!isConnectedGeneration(current, connectionGeneration)) return false;
-			const document = current.layoutDocumentsByWorkspace[workspaceId];
-			const stillPlaced = document
-				? collectAllGroups(document)
-						.flatMap((group) => group.tabs)
-						.some((tab) => tab.kind === "chat" && tab.sessionId === sessionId)
-				: false;
-			if (!stillPlaced) return false;
-			current.hydrateSession(
-				summary,
-				messagesToRuntime(messages, summary.lastSettlement),
-				false,
-				summary.live ? undefined : syncedTick,
-				{ activate: false },
+			const placement = sessionPlacement(
+				current.layoutDocumentsByWorkspace[workspaceId],
+				sessionId,
 			);
+			if (!placement) return false;
+			const hydrated = messagesToRuntime(messages, summary.lastSettlement);
+			const tick = summary.live ? undefined : syncedTick;
+			if (placement === "chat")
+				current.hydrateSession(summary, hydrated, false, tick, { activate: false });
+			else current.installSessionRuntime(summary, hydrated, tick);
 			const installed = useAppStore.getState();
-			const installedDocument = installed.layoutDocumentsByWorkspace[workspaceId];
-			const placementSurvives = installedDocument
-				? collectAllGroups(installedDocument)
-						.flatMap((group) => group.tabs)
-						.some((tab) => tab.kind === "chat" && tab.sessionId === sessionId)
-				: false;
-			const cacheInstalled = (installed.tabsByWorkspace[workspaceId] ?? []).some(
-				(tab) => tab.kind === "chat" && tab.sessionId === sessionId,
-			);
+			const cacheInstalled =
+				placement === "resource" ||
+				(installed.tabsByWorkspace[workspaceId] ?? []).some(
+					(tab) => tab.kind === "chat" && tab.sessionId === sessionId,
+				);
 			return (
-				placementSurvives &&
+				sessionPlacement(installed.layoutDocumentsByWorkspace[workspaceId], sessionId) ===
+					placement &&
 				cacheInstalled &&
 				!installed.removedWorkspaceIds[workspaceId] &&
 				!installed.deletedSessionsByWorkspace[workspaceId]?.[sessionId] &&
@@ -145,12 +198,7 @@ export function useDeletedChatPlacementReconciliation(workspaceId: string): void
 				collectAllGroups(document)
 					.flatMap((group) => group.tabs)
 					.flatMap((tab) => {
-						const sessionId =
-							tab.kind === "chat"
-								? tab.sessionId
-								: tab.kind === "document" && tab.documentKind === "todo-plan"
-									? tab.sourceId
-									: null;
+						const sessionId = layoutTabSessionId(tab);
 						return sessionId && Object.hasOwn(deletedSessions, sessionId) ? [sessionId] : [];
 					}),
 			),
@@ -173,6 +221,13 @@ export function useDeletedChatPlacementReconciliation(workspaceId: string): void
 			});
 		}
 	}, [connectionGeneration, deletedSessions, document, workspaceId]);
+}
+
+export function useComposerFocusExpiry(workspaceId: string): void {
+	const stale = useAppStore((state) => selectComposerFocusRequestStale(state, workspaceId));
+	useEffect(() => {
+		if (stale) useAppStore.getState().clearComposerFocusRequest();
+	}, [stale]);
 }
 
 export function useWorkspaceChatCatalogReconciliation(
@@ -204,20 +259,23 @@ export function useWorkspaceChatCatalogReconciliation(
 	}, [routeTargetResolved]);
 
 	useEffect(() => {
+		if (document) rememberPlacedChats(workspaceId, document);
+	}, [document, workspaceId]);
+
+	useEffect(() => {
 		if (!layoutReady || status !== "connected" || connectionGeneration === 0) return;
 		const stateAtRequest = useAppStore.getState();
 		const startedRouteTargetGeneration = routeChatTargetGeneration;
 		const baselineDocument = stateAtRequest.layoutDocumentsByWorkspace[workspaceId];
+		if (!baselineDocument) return;
+		const entry = rememberPlacedChats(workspaceId, baselineDocument);
 		const baselinePlacedSessionIds = baselineDocument
 			? collectAllGroups(baselineDocument)
 					.flatMap((group) => group.tabs)
-					.flatMap((tab) =>
-						tab.kind === "chat"
-							? [tab.sessionId]
-							: tab.kind === "document" && tab.documentKind === "todo-plan"
-								? [tab.sourceId]
-								: [],
-					)
+					.flatMap((tab) => {
+						const sessionId = layoutTabSessionId(tab);
+						return sessionId ? [sessionId] : [];
+					})
 			: [];
 		const baselineSessionIds = [
 			...new Set([
@@ -240,6 +298,7 @@ export function useWorkspaceChatCatalogReconciliation(
 				if (live()) toast.error(errorText(error), t("workbench.chat.loadFailed"));
 				return null;
 			});
+		let autoOpen: AutoOpenAttempt | null = null;
 		void getTransport()
 			.request("session.list", { workspaceId })
 			.then(async (summaries) => {
@@ -264,14 +323,8 @@ export function useWorkspaceChatCatalogReconciliation(
 						commit(pruned);
 					}
 				}
-				const placed = new Set(
-					latestDocument
-						? collectAllGroups(latestDocument)
-								.flatMap((group) => group.tabs)
-								.filter((tab) => tab.kind === "chat")
-								.map((tab) => tab.sessionId)
-						: [],
-				);
+				const placed = placedChatSessionIds(latestDocument);
+				if (latestDocument) rememberPlacedChats(workspaceId, latestDocument);
 				let handledRouteSessionId: string | null = null;
 				const target = selectCurrentRouteChatTarget(useAppStore.getState());
 				if (target?.workspaceId === workspaceId) {
@@ -323,7 +376,8 @@ export function useWorkspaceChatCatalogReconciliation(
 						}
 					}
 				}
-				const autoOpenAlreadyAttempted = !claimAutoOpenAttempt(workspaceId, connectionGeneration);
+				autoOpen = claimAutoOpenAttempt(entry, connectionGeneration);
+				const autoOpenAlreadyAttempted = autoOpen === null;
 				const toOpen: typeof summaries = [];
 				const toHistory: typeof summaries = [];
 				for (const summary of [...summaries].sort((a, b) => b.updatedAt - a.updatedAt)) {
@@ -332,6 +386,7 @@ export function useWorkspaceChatCatalogReconciliation(
 					if (
 						handledRouteSessionId === null &&
 						!autoOpenAlreadyAttempted &&
+						!entry.previouslyPlaced.has(summary.sessionId) &&
 						(summary.live || (summary.openTodos ?? 0) > 0) &&
 						toOpen.length < AUTO_OPEN_CHAT_LIMIT
 					) {
@@ -344,13 +399,14 @@ export function useWorkspaceChatCatalogReconciliation(
 					handledRouteSessionId === null &&
 					!autoOpenAlreadyAttempted &&
 					placed.size === 0 &&
-					toOpen.length === 0
+					!hasResourcePlacement(latestDocument) &&
+					toOpen.length === 0 &&
+					![...entry.previouslyPlaced].some((id) => authoritativeSessionIds.has(id))
 				) {
 					const fallback = toHistory.shift();
 					if (fallback) toOpen.push(fallback);
 				}
-				const navigation =
-					toOpen.length > 0 ? captureCenterNavigation(useAppStore.getState(), workspaceId) : null;
+				const navigation = entry.navigation;
 				const loads = toOpen.map((summary) => ({
 					summary,
 					result: useAppStore.getState().sessions[summary.sessionId]
@@ -359,26 +415,28 @@ export function useWorkspaceChatCatalogReconciliation(
 				}));
 				let openedCount = 0;
 				const failedToOpen: typeof summaries = [];
-				for (const load of loads) {
-					if (!live()) continue;
-					let cache: Extract<EditorTab, { kind: "chat" }> | undefined;
-					if (load.result === "cached") {
-						const state = useAppStore.getState();
-						if (!state.sessions[load.summary.sessionId]) continue;
-						cache = state.tabsByWorkspace[workspaceId]?.find(
+				const skipped: typeof summaries = [];
+				const cachedTab = (sessionId: string, title: string) => {
+					const state = useAppStore.getState();
+					return (
+						state.tabsByWorkspace[workspaceId]?.find(
 							(tab): tab is Extract<EditorTab, { kind: "chat" }> =>
-								tab.kind === "chat" && tab.sessionId === load.summary.sessionId,
+								tab.kind === "chat" && tab.sessionId === sessionId,
 						) ?? {
-							kind: "chat",
-							id: chatTabId(workspaceId, load.summary.sessionId),
+							kind: "chat" as const,
+							id: chatTabId(workspaceId, sessionId),
 							workspaceId,
 							name:
 								state.closedChatsByWorkspace[workspaceId]?.find(
-									(chat) => chat.sessionId === load.summary.sessionId,
-								)?.title ?? load.summary.title,
-							sessionId: load.summary.sessionId,
-						};
-					} else {
+									(chat) => chat.sessionId === sessionId,
+								)?.title ?? title,
+							sessionId,
+						}
+					);
+				};
+				for (const load of loads) {
+					if (!live()) continue;
+					if (load.result !== "cached") {
 						const loaded = await load.result;
 						if (!live()) continue;
 						if (!loaded) {
@@ -386,25 +444,42 @@ export function useWorkspaceChatCatalogReconciliation(
 							continue;
 						}
 						const { summary, messages } = loaded.result;
-						useAppStore
-							.getState()
-							.hydrateSession(
-								summary,
-								messagesToRuntime(messages, summary.lastSettlement),
-								false,
-								summary.live ? undefined : loaded.syncedTick,
-								{ activate: false },
-							);
-						const state = useAppStore.getState();
-						cache = state.tabsByWorkspace[workspaceId]?.find(
-							(tab): tab is Extract<EditorTab, { kind: "chat" }> =>
-								tab.kind === "chat" && tab.sessionId === summary.sessionId,
-						);
-						if (!state.sessions[summary.sessionId] || !cache) continue;
+						if (!useAppStore.getState().sessions[summary.sessionId]) {
+							useAppStore
+								.getState()
+								.hydrateSession(
+									summary,
+									messagesToRuntime(messages, summary.lastSettlement),
+									false,
+									summary.live ? undefined : loaded.syncedTick,
+									{ activate: false },
+								);
+						}
 					}
+					if (!useAppStore.getState().sessions[load.summary.sessionId]) {
+						skipped.push(load.summary);
+						continue;
+					}
+					const cache = cachedTab(load.summary.sessionId, load.summary.title);
 					const state = useAppStore.getState();
-					const activate = handledRouteSessionId === null && openedCount === 0;
+					const currentDocument = state.layoutDocumentsByWorkspace[workspaceId];
+					if (currentDocument) rememberPlacedChats(workspaceId, currentDocument);
+					if (entry.previouslyPlaced.has(load.summary.sessionId)) {
+						skipped.push(load.summary);
+						continue;
+					}
+					const currentPlaced = placedChatSessionIds(currentDocument);
+					const closedDuringEntry = summaries.some(
+						(summary) =>
+							entry.previouslyPlaced.has(summary.sessionId) &&
+							!currentPlaced.has(summary.sessionId),
+					);
+					const activate =
+						handledRouteSessionId === null &&
+						openedCount === 0 &&
+						(!closedDuringEntry || currentPlaced.size === 0);
 					openedCount += 1;
+					if (autoOpen) autoOpen.spent = true;
 					const routed = layoutOpenOptionsForNavigation(state, workspaceId, navigation);
 					state.enqueueLayoutIntent({
 						kind: "open",
@@ -416,7 +491,7 @@ export function useWorkspaceChatCatalogReconciliation(
 						countNavigation: false,
 					});
 				}
-				const history = [...toHistory, ...failedToOpen];
+				const history = [...toHistory, ...failedToOpen, ...skipped];
 				if (!live() || history.length === 0) return;
 				useAppStore.getState().noteClosedChats(
 					workspaceId,
@@ -430,6 +505,11 @@ export function useWorkspaceChatCatalogReconciliation(
 			})
 			.catch((error: unknown) => {
 				if (live()) toast.error(errorText(error), t("workbench.chat.loadWorkspaceFailed"));
+			})
+			.finally(() => {
+				if (autoOpen && isConnectedGeneration(useAppStore.getState(), connectionGeneration)) {
+					autoOpen.spent = true;
+				}
 			});
 		return () => {
 			current = false;

@@ -1,5 +1,6 @@
 import { useT } from "@thinkrail/locales/react";
 import { LoadingRegion } from "@thinkrail/ui/skeleton";
+import { Toolbar } from "@thinkrail/ui/toolbar";
 import { cn } from "@thinkrail/ui/utils";
 import { type ReactNode, Suspense, useEffect, useMemo, useState } from "react";
 import {
@@ -10,11 +11,16 @@ import {
 } from "../host";
 import {
 	canonicalWorkspacePath,
+	type DiffSideLabels,
 	describeResource,
 	diffResourceMeta,
+	type FrameFocus,
 	type ResourceRenderer,
+	type ResourceReveal,
 	type SurfaceReview,
 } from "../registry";
+import type { HtmlViewport } from "../renderers/html/viewport";
+import { DiffWrapToggle } from "./DiffWrapToggle";
 import { GuardedRendererDiff } from "./GuardedRendererDiff";
 import { surfaceLineCount } from "./largeDiff";
 import { type RendererLayout, RendererToggles } from "./RendererToggles";
@@ -40,10 +46,15 @@ export interface ResourcePreviewProps {
 	onLayout?: ((layout: ResourcePreviewLayout) => void) | undefined;
 	viewState?: unknown;
 	onViewState?: ((viewState: unknown) => void) | undefined;
+	reveal?: ResourceReveal | undefined;
 	leading?: ReactNode;
 	actions?: ReactNode;
 	className?: string | undefined;
 	compact?: boolean | undefined;
+	htmlViewport?: HtmlViewport | undefined;
+	frameFocus?: FrameFocus | undefined;
+	sideLabels?: DiffSideLabels | undefined;
+	reviewable?: boolean | undefined;
 }
 
 interface ResolvedProps extends ResourcePreviewProps {
@@ -106,9 +117,24 @@ export function ResourcePreview(props: ResourcePreviewProps) {
 		<ScopedResourcePreview {...props} workspaceId={workspaceId} sessionId={sessionId} />
 	);
 	const compact = props.compact ?? environment.compact ?? false;
-	if (compact === (environment.compact ?? false)) return preview;
+	const htmlViewport = props.htmlViewport ?? environment.htmlViewport;
+	const frameFocus = props.frameFocus ?? environment.frameFocus;
+	if (
+		compact === (environment.compact ?? false) &&
+		htmlViewport === environment.htmlViewport &&
+		frameFocus === environment.frameFocus
+	) {
+		return preview;
+	}
 	return (
-		<ResourceEnvironmentProvider value={{ ...environment, compact }}>
+		<ResourceEnvironmentProvider
+			value={{
+				...environment,
+				compact,
+				...(htmlViewport ? { htmlViewport } : {}),
+				...(frameFocus ? { frameFocus } : {}),
+			}}
+		>
 			{preview}
 		</ResourceEnvironmentProvider>
 	);
@@ -220,12 +246,12 @@ function PreviewToolbar({
 	layout?: { value: RendererLayout; onChange: (layout: RendererLayout) => void } | undefined;
 }) {
 	const t = useT();
-	const { ReviewSend } = useResourceHost();
+	const { ReviewSend, OpenInBrowser } = useResourceHost();
 	const { compact } = useResourceEnvironment();
+	if (compact && props.leading === undefined && props.actions === undefined) return null;
 	return (
-		<div
+		<Toolbar
 			data-testid="resource-view-toggle"
-			role="toolbar"
 			aria-label={t("panels.filePane.resourceView")}
 			className="flex h-32 shrink-0 items-center gap-4 border-border-default border-b bg-container-header-bg px-12"
 		>
@@ -233,6 +259,7 @@ function PreviewToolbar({
 			{compact ? null : (
 				<>
 					<ReviewSend workspaceId={props.workspaceId} paths={paths} sessionId={props.sessionId} />
+					{props.before !== undefined && renderer.capabilities.lineWrap ? <DiffWrapToggle /> : null}
 					<RendererToggles
 						candidates={candidates}
 						renderer={renderer}
@@ -241,13 +268,17 @@ function PreviewToolbar({
 					/>
 				</>
 			)}
+			{OpenInBrowser && props.before === undefined ? (
+				<OpenInBrowser workspaceId={props.workspaceId} path={props.path} />
+			) : null}
 			{props.actions}
-		</div>
+		</Toolbar>
 	);
 }
 
 function PreviewView(props: ResolvedProps & { file: ReadyFile }) {
 	const { FileReview } = useResourceHost();
+	if (props.reviewable === false) return <ReviewedPreviewView {...props} review={undefined} />;
 	return (
 		<FileReview
 			workspaceId={props.workspaceId}
@@ -260,7 +291,9 @@ function PreviewView(props: ResolvedProps & { file: ReadyFile }) {
 	);
 }
 
-function ReviewedPreviewView(props: ResolvedProps & { file: ReadyFile; review: SurfaceReview }) {
+function ReviewedPreviewView(
+	props: ResolvedProps & { file: ReadyFile; review: SurfaceReview | undefined },
+) {
 	const { workspaceId, path, file, rendererId, onRendererId, review } = props;
 	const resource = useMemo(
 		() => describeResource(workspaceId, path, file.meta),
@@ -269,7 +302,7 @@ function ReviewedPreviewView(props: ResolvedProps & { file: ReadyFile; review: S
 	const { mobile, candidates, renderer, implementationKey, placedThreadIds, onPlacedThreadIds } =
 		useRendererSelection(resource, "view", rendererId);
 	const paths = useMemo(() => [path], [path]);
-	const reviews = useMemo(() => [review], [review]);
+	const reviews = useMemo(() => (review ? [review] : []), [review]);
 
 	return (
 		<PreviewFrame
@@ -296,9 +329,10 @@ function ReviewedPreviewView(props: ResolvedProps & { file: ReadyFile; review: S
 				mobile={mobile}
 				resource={resource}
 				content={file.content}
-				review={review}
+				{...(review ? { review } : {})}
 				onPlacedThreadIds={onPlacedThreadIds}
 				{...implementationViewState(props, implementationKey)}
+				{...(props.reveal ? { reveal: props.reveal } : {})}
 			/>
 		</PreviewFrame>
 	);
@@ -309,6 +343,9 @@ type DiffSides = { before: string; original: ReadyFile; modified: ReadyFile };
 function PreviewDiff(props: ResolvedProps & DiffSides) {
 	const { FileReview } = useResourceHost();
 	const { workspaceId, sessionId, path, before } = props;
+	if (props.reviewable === false) {
+		return <ReviewedPreviewDiff {...props} after={undefined} prior={undefined} />;
+	}
 	return (
 		<FileReview workspaceId={workspaceId} path={path} kind="diff" sessionId={sessionId}>
 			{(after) => (
@@ -321,11 +358,15 @@ function PreviewDiff(props: ResolvedProps & DiffSides) {
 }
 
 function ReviewedPreviewDiff(
-	props: ResolvedProps & DiffSides & { after: SurfaceReview; prior: SurfaceReview },
+	props: ResolvedProps &
+		DiffSides & { after: SurfaceReview | undefined; prior: SurfaceReview | undefined },
 ) {
 	const { workspaceId, path, before, original, modified, rendererId, onRendererId, after, prior } =
 		props;
-	const review = useMemo(() => ({ worktree: after, base: prior }), [after, prior]);
+	const review = useMemo(
+		() => (after && prior ? { worktree: after, base: prior } : undefined),
+		[after, prior],
+	);
 	const descriptorMeta = useMemo(
 		() => diffResourceMeta(original.meta, modified.meta),
 		[original.meta, modified.meta],
@@ -341,7 +382,7 @@ function ReviewedPreviewDiff(
 	const { mobile, candidates, renderer, implementationKey, placedThreadIds, onPlacedThreadIds } =
 		useRendererSelection(resource, "diff", rendererId);
 	const paths = useMemo(() => [path, before], [path, before]);
-	const reviews = useMemo(() => [after, prior], [after, prior]);
+	const reviews = useMemo(() => (after && prior ? [after, prior] : []), [after, prior]);
 	const layout = mobile ? "unified" : (props.layout ?? "unified");
 	const { onLayout } = props;
 	const lineCount = useMemo(
@@ -394,9 +435,10 @@ function ReviewedPreviewDiff(
 				modified={modified.content}
 				layout={layout}
 				ignoreWhitespace={false}
-				review={review}
+				{...(review ? { review } : {})}
 				onPlacedThreadIds={onPlacedThreadIds}
 				lineCount={lineCount}
+				{...(props.sideLabels ? { sideLabels: props.sideLabels } : {})}
 				{...implementationViewState(props, implementationKey)}
 			/>
 		</PreviewFrame>

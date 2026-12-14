@@ -10,8 +10,9 @@ tags: [public-surface-checked]
 
 ## Responsibility
 
-A workspace is a `git worktree` on its own branch under the data dir — the anchor for files/git/terminals/
-chats. Its **display `name` is decoupled from its git `branch`**: `name` is a human-readable label
+A workspace is a `git worktree` on its own branch under the **managed-worktree root** — the anchor for files/git/terminals/
+chats. The root is `<dataDir>/worktrees` unless the `worktreeDirectory` setting names another one for future
+creations; existing worktrees never move. Its **display `name` is decoupled from its git `branch`**: `name` is a human-readable label
 (Title Case, spaces) and `branch` is a kebab slug derived from it — they were once held equal, and still
 coincide for the auto `workspace-N` placeholder, but a named workspace carries both distinctly.
 
@@ -21,8 +22,61 @@ folder itself (git's *main working tree*) — the "just work in my project folde
 **non-removable and non-renamable**. Any **existing worktree** the user explicitly attaches is recorded in
 place as `kind: "external"` — outside the data dir, never created or mutated here.
 
+A third kind is **ThinkRail-owned and never git**: a **chat without a project** (`kind: "chat"`) is its own
+folder `<dataDir>/chats/<yyyy-mm-dd>-<short id>` (local date; the id extends on collision — no words from
+the prompt, architecture Decision 8 stands) in the one built-in **Chats container** project
+(`Project.kind: "chats"`, root `<dataDir>/chats`, slug `chats`, permanently untrusted, found or created by
+kind with an opaque id, never closed). The record keeps the required wire fields with inert values
+(`branch: ""`, `baseBranch: ""`, `name: "Chat"`, `renamed: true` so `set_title` names only the
+conversation); `kind` is the only marker and every git consumer gates on it. `chats.ts` owns the container
+and chat records: `ensureChatsContainer`, `createChatRecord`, `chatWorkspaces`, `getChatWorkspace`,
+`markChatDeletionPending` (persisted before any destructive step so a crash leaves a visible
+"deletion incomplete" chat, never a half-gone one), `recordChatContinuation` (the durable
+`continuedTo: { projectId, workspaceId, sessionId }[]` link to the workspace a chat's summary went to —
+it survives compaction of the transcript card), `dropChatRecord`, an in-memory chat-id cache for the
+host's per-event push scoping (`isChatWorkspaceId` / `isChatsContainerId` — only this process writes the
+store), and the refusal helpers (`assertNotChatsContainer`, `assertNotChatWorkspace`) the doors below use.
+The session, the terminal and the teardown are composed in `host` (`host/chats.ts`): a chat owns exactly
+one top-level session, a second one is a new chat, and deleting trashes the transcripts file by file, the
+delegated conversations and then the folder (`trash` is not this module's dependency). Refused here: `renameWorkspace`, settle /
+unsettle, `setWorkspaceDiffBase`, `forgetWorkspace` / `removeWorkspace` (delete the chat instead),
+`workspaceDiffStats`; `reclaimWorktree`, `recordWorkspaceHead` and `setWorkspaceReview` are no-ops;
+`listWorkspaces(container)` returns the chat rows without Default ensure, external refresh or diff stats;
+`openProjectById` never hands the container to `createWorkspace` / `openExistingWorktree`, and a worktree
+registered under the chats root is neither offered by `listExistingWorktrees` nor admitted by
+`openExistingWorktree` (the projects barrel's reserved-root check, before any Git read).
+
 ## Boundary
 
+- **Owns:** **`previewRefPaths(project, ref, roots)`** — what a worktree cut from `ref` would hold at `roots`,
+  without creating one, for the New Workspace dialog's skill/template preview. The ref resolves exactly as
+  creation's start point does (a `<remote>/<branch>` through `refs/remotes/…`, never a same-named local
+  branch; unsafe refs are refused), and only roots that exist at the commit are extracted. Extraction goes
+  through a throwaway `GIT_INDEX_FILE` (`read-tree --prefix` per root + `checkout-index --prefix`), so the
+  repo's own index and working tree are never touched, into `<dataDir>/cache/ref-previews/<projectId>/<sha>`,
+  which is landed by atomic rename. It is keyed by commit, so it is immutable and a hit is free. The folder
+  keeps an empty `.git` marker so pi's ancestor `.agents/skills` walk stops at the preview root, just as it
+  stops at the project's git root. Concurrent requests for one commit share one extraction. A hit refreshes
+  the folder's mtime; per project the 4 most recently used previews survive, and older ones and orphaned
+  `.tmp-` staging folders are pruned only after 10 idle minutes, so a folder just handed to a reader is never
+  deleted under it. Any failure answers `null` (logged), and the caller falls back to the current checkout.
+  The root list is the caller's (host composes `agent`'s `PROJECT_SKILL_ROOTS` + `templates`'
+  `PROJECT_TEMPLATE_ROOT`), so this module never learns what a skill is.
+- **Worktree root.** The host injects `getConfig().worktreeDirectory` through `setWorktreeDirectoryResolver`
+  (settings is not this module's dependency); an unset, blank or non-absolute value is `<dataDir>/worktrees`.
+  Planning reads the root **once** and the creation record pins it, so a setting changed mid-creation affects
+  only the next one, and Retry reuses the planned path. `managedWorktreeRoots()` is the default root plus the
+  configured one, for consumers that place a cwd by root (host's extension session scope); a root configured
+  earlier and changed since is not remembered. Because cleanup and removal delete folders under a root, a
+  root is refused (`WORKSPACE_PATH_TAKEN`, or `CHATS_CONTAINER` for the Chats root) when `<root>/<slug>` lies
+  in the reserved Chats root, inside a managed workspace (removal reclaims its folder, taking the nested
+  checkouts with it), inside another creation's folder, or — for a **configured** root — inside a user's
+  checkout: a project folder or an attached worktree. That last refusal keeps new checkouts out of folders
+  the user works in, where they would show up as untracked content and could be deleted with it; it does not
+  apply to the data-dir default, which a home-folder repository may legitimately contain. The checks run at
+  planning, before any record exists, and again at `prepare` against the pinned root, so a retried or
+  persisted creation is held to them before any Git or filesystem mutation. Paths are compared through
+  their nearest existing ancestor's real path, so a symlinked spelling of a root does not escape the rules.
 - **Owns:** `listExistingWorktrees(projectId)` (**async** — parses `git worktree list --porcelain -z` read
   through `gitAsync`, the same request-path-read rule `git/SPEC.md` states for `gitStatus`/`listCommits`:
   this is the Existing-Worktree dialog's populate call, so a slow/large registry must not freeze the host's
@@ -69,13 +123,18 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   have landed it while the fetch was in flight, and a create that would have succeeded must not lose that race;
   `Workspace.baseBranch` records **creation provenance** — the ref the worktree was cut from, which never
   moves afterwards (what the diff is measured *against* is the separate, re-pointable `diffBase`; see
-  `setWorkspaceDiffBase`); **branch name made unique
-  against refs, worktree dirs *and* the project's in-flight creations** — archiving leaves the branch behind and renaming frees a
-  branch name whose worktree directory stays occupied, so candidate names skip both, and a creation holds its
-  name from the first instant; path
-  `dataDir/worktrees/<project-slug>/<branch>`; **seeds the ephemeral per-workspace scratch dir**
+  `setWorkspaceDiffBase`); **branch names skip existing refs, worktree dirs, paths owned in the registry,
+  and creation reservations.** Renaming frees the original branch name, but a registered workspace still
+  owns its path even when the directory is missing (#1529). Managed creation takes one registry snapshot
+  for allocation and applies the same per-path rule as the live creation guards (a path is **claimed** when
+  it is or contains a workspace, a project or another creation's folder), and checks the root's
+  `<root>/<slug>` folder once against the nesting rule below. A creation reserves its branch name from the first instant. Allocation
+  lists heads once (`for-each-ref`, compared case-insensitively — a
+  case-only twin is the same ref file on macOS/Windows) and stays synchronous so a name is reserved atomically
+  (issue #1229: one `show-ref` per candidate blocked the event loop ~1 s at 100 `workspace-N` branches); path
+  `<managed-worktree-root>/<project-slug>/<branch>` (**Worktree root** below); **seeds the per-workspace artifacts folder**
   (`WORKSPACE_CONTEXT_DIR`, with a self-ignoring `*` `.gitignore` — zero git footprint) in the
-  new worktree, the home for temp docs (task-specs / working files) that stay out of git yet remain
+  new worktree, the home for temp docs and agent outputs ([[submodule-server-artifacts]]) that stay out of git yet remain
   scannable by the spec tools (the path convention lives in `@thinkrail/shared/paths`; see
   [[submodule-workflow-skills]]'s artifacts rules); a **user-supplied name is the display name** (casing +
   punctuation preserved via `toDisplayName`; the branch is derived from it) and **sets `renamed: true`** at
@@ -86,9 +145,12 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   after its git subprocess)),
   **background creation** (`creations.ts` over the `creationRecords.ts` store; issue #874 — a sync
   `worktree add` of a large monorepo froze the host's only event loop for the whole checkout and outlived the
-  client's 60s request): `startWorkspaceCreation(projectId, { name?, baseRef?, kickoff? })` plans the branch and
-  path synchronously, persists a record in `workspace-creations.json` (`state: running`, `phase: preparing`, the
-  full kickoff incl. images) and returns its `WorkspaceCreation` view before any git runs. The job then
+  client's 60s request): `startWorkspaceCreation(projectId, { name?, baseRef?, kickoff?, origin? })` plans the
+  branch and path synchronously, persists a record in `workspace-creations.json` (`state: running`, `phase:
+  preparing`, the full kickoff incl. images, the root it was planned under as a host-only `managedRoot` — a
+  record from before the field is read as `<dataDir>/worktrees`, the only root that existed — and a host-only
+  `origin: "agent"` for an agent's `start_workspace`, neither of which reaches the wire view) and returns its
+  `WorkspaceCreation` view before any git runs. The job then
   (1) fetches a missing remote base, resolves the OID, and runs `worktree add --no-checkout` through `gitAsync`
   (no file writes, so it is quick), (2) moves to `phase: checking-out` and runs `git checkout --progress
   --no-recurse-submodules -f <branch> --` in the new worktree — the split exists because git reports checkout
@@ -111,8 +173,9 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   hook that stays silent for longer (a huge LFS object) hits the same window on every retry; a configurable
   window is a follow-up. On success the
   record becomes the `Workspace` (same id) through `registerManagedWorkspace`, the injected **handoff**
-  (`setWorkspaceCreationHandoff`) runs, and the record is deleted with a `removed` event carrying the workspace
-  plus the handoff's `sessionId` / `kickoffError`. **On failure** (`WORKTREE_ADD_FAILED`,
+  (`setWorkspaceCreationHandoff`, given the kickoff and the origin) runs, and the record is deleted with a
+  `removed` event carrying the workspace plus the handoff's `sessionId` / `kickoffError`; the chat's model and
+  effort the handoff also reports go only to the job's in-process caller. **On failure** (`WORKTREE_ADD_FAILED`,
   `WORKTREE_CHECKOUT_FAILED`, `WORKTREE_CHECKOUT_STALLED`, `WORKSPACE_PATH_TAKEN`; the message is git's
   stderr minus progress lines, for display only) the job cleans up **only what it provably created**. The
   ownership marker is the persisted `baseOid`, written only after the folder was confirmed absent, right
@@ -120,12 +183,13 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   fails the create untouched, and a failed `worktree add` compare-and-deletes only the branch it may have
   made and drops the marker. With the marker, cleanup runs `worktree remove --force --force` (it also clears a
   missing or locked registration), removes a leftover directory (async, only once git no longer lists it and
-  only under `dataDir/worktrees`), then `update-ref -d refs/heads/<branch> <baseOid>`, which refuses a branch
+  only when it is exactly `<managedRoot>/<slug>/<branch>` of the record's own pinned root — never under a root
+  configured since, never the slug folder or deeper, never in the Chats root), then `update-ref -d refs/heads/<branch> <baseOid>`, which refuses a branch
   that moved. It reports whether nothing of ours remains (`clean`) and whether it removed anything; the record
   keeps `failed` with `cleanedUp: true` only when both hold, and keeps its marker — so Retry and Dismiss clean
   up again — whenever anything is left.
-  **Cleanup never touches a folder ThinkRail has open** (`managedPathOwned`: a workspace at that path or a
-  project at or inside it), re-checked after every await before each destructive step, and the host's
+  **Cleanup never touches a folder ThinkRail has open** (`managedPathOwned`: the path is claimed, or lies inside
+  a managed workspace or another creation), re-checked after every await before each destructive step, and the host's
   project-open door refuses a folder a creation still owns (`creationOwnsPath`), so nothing can adopt it
   mid-cleanup; a branch checked out in another worktree is left alone. **Host restart:** graceful shutdown
   aborts running jobs (`stopWorkspaceCreations`) and `interruptWorkspaceCreations` marks every leftover
@@ -144,15 +208,55 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   full kickoff (Edit & retry prefills from it); an in-memory latch refuses a second dismiss or a retry while one
   runs. Projects resolve through `getProjects()`, so closing a
   project (a soft flag) never strands a creation.
-  `renameWorkspace` (**sync**; sets the sanitized, casing- and script-preserving display `name` and always
+  `createWorkspace` and **`createWorkspaceWithChat(projectId, opts, signal?)`** start a job and await it in
+  process: a job that fails is discarded (the caller has the error), and the second returns the handoff's
+  outcome. Its `signal` (Stop on `start_workspace`) aborts the job's git work and discards the record and
+  anything the job cut, failing with `WorkspaceCreationStopped`; a cleanup that cannot finish (a folder
+  git cannot remove) keeps the record, marked `interrupted` with its marker, so Retry and Dismiss clean up
+  again, and the call fails saying what was left. Once the handoff runs the workspace is registered and
+  the call completes regardless.
+  `renameWorkspace` (**sync**; throws for Default/external before any Git read, then adopts the live managed
+  branch like `syncWorkspaceBranch`, so it never acts on a stale stored branch;
+  sets the sanitized, casing- and script-preserving display `name` and always
   sets `renamed: true`, so automatic naming never touches it again. **`opts.branch`** is the agent's English
   slug from `set_title`: when present, the branch becomes the slug's ASCII kebab form, clamped to 60 (the display name
   may be any script, so the branch is never derived from it), uniqued against refs + worktree dirs, and moved with
   `git branch -m`, while the **worktree dir never moves** (pi keys sessions and terminals/tabs by that exact
-  cwd); a slug that sanitizes to nothing keeps the current branch. The branch-moving path re-points sibling
-  records whose `baseBranch` or `diffBase` named the old branch, re-loads the registry after the Git
-  subprocess so a concurrent removal is not resurrected, saves once, and emits `updated` for every changed
-  record. Without `opts.branch` — the manual wire method — only the display label changes: `branch`,
+  cwd); a blank or sanitizes-to-nothing slug keeps the current branch. The move runs only when
+  `branchMoveOwed(workspace, opts.by)` (not `renamed`, or `branchNamePending` equals the caller's
+  `opts.by`) and only on the workspace's **own branch**: the branch the worktree was created on,
+  derived as `basename(worktreePath)`. That is exact because the worktree dir is
+  `<managed-worktree-root>/<slug>/<creation branch>` and never moves, ThinkRail branch names never contain `/`,
+  and the only branch move gives a branch other than the basename. Otherwise the name is still set,
+  `renamed: true` is still set, `branchNamePending = opts.by` (the naming chat's session id) records that
+  the move is owed to that chat only, and
+  the call returns `branchKept`: `"detached"` when `HEAD` is detached or unreadable (mid-rebase `-m` would
+  corrupt the rebase's head-name), `"not-own"` when the worktree has a branch checked out outside ThinkRail.
+  An own branch with a configured upstream is kept as `"published"`, including when a narrow fetch
+  refspec or pruning leaves no tracking ref: the branch's `remote` and `merge` config still protect it.
+  Otherwise an exact same-name remote-tracking ref on a configured remote counts only when its tip is
+  the current branch tip or an ancestor of it. A fetched teammate branch or old squash branch with commits
+  outside that history does not prevent naming. This is conservative local evidence, not proof of who
+  pushed: a same-name ref at the shared base also counts, preserving a branch pushed before any own
+  commit. The same rule keeps a reused name when an old same-name remote branch was merged with a
+  merge commit and its tip remains in the new branch's history; if that remote branch has not been
+  deleted, the next push continues it. A branch pushed without an upstream and later rewritten or
+  advanced remotely cannot be identified reliably. No fetch or remote probe runs. In a partial clone (a promisor
+  configured) the ancestry read passes `--no-lazy-fetch`; an ordinary clone omits the flag, so a Git older
+  than 2.44, which rejects it, still reads the history there. An unsupported or failed read is unverified. Remote names containing `/` are supported; a remote branch
+  with a different path but the same basename does not count. A failed metadata read
+  keeps the branch as `"unverified"` while still setting the display name. Publication is final for naming:
+  it clears `branchNamePending` instead of leaving an automatic move owed after a later unpublish/prune.
+  An unverified read remains retryable by the same chat, like a detached or adopted branch.
+  `renamed` locks only the display name: once `HEAD` is back on the own branch, a later call from the same
+  chat with `opts.branch` moves it if its publication state is readable and it is still unpublished.
+  Every call that does not temporarily keep a branch clears `branchNamePending`, so a
+  manual rename cancels the owed move; a later chat never inherits it (its task would give a different slug,
+  and the branch may already back a PR). `branchNamePending` is the one persisted naming field besides
+  `renamed`. Returns `{ workspace, branchKept? }`. The branch-moving path
+  re-points sibling records whose `baseBranch` or `diffBase` named the old branch, re-loads the registry
+  after the Git subprocess so a concurrent removal is not resurrected, saves once, and emits `updated` for
+  every changed record. Without `opts.branch` — the manual wire method — only the display label changes: `branch`,
   `worktreePath`, `baseBranch`, and `diffBase` stay untouched, no Git mutation runs, and one full-snapshot
   `updated` is emitted.
   **`name` and `branch` deliberately differ** after such a rename — the name is display-only and may repeat;
@@ -160,8 +264,10 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   invalid names still throw; callers decide presentation),
   `listWorkspaces(projectId, { includeDiffStats? })` (**async**; complete authoritative membership/order
   after Default ensure + user-owned folder-truth reconciliation — that sync prologue's load→mutate→save
-  completes before the first await; the diff-stat badges then resolve **in parallel through `gitAsync`**,
-  off the event loop, and **membership is re-read after the awaits** (the same stale-snapshot discipline
+  completes before the first await — managed rows adopt their live branch there too, one registry load and
+  no Git spawn per row (`headBranchAt` reads the gitfile and `HEAD` from disk; only a reftable repo spawns
+  Git), saved once; then the diff-stat badges resolve through `gitAsync`
+  off the event loop (diff ranges never depend on `branch`), and **membership is re-read after the awaits** (the same stale-snapshot discipline
   as the writers): a workspace created while the badges resolved must appear in this response, because its
   `created` push may reach a client before this reply seeds that client's list, where a push into an
   unlisted project is deliberately not folded — a mid-flight row ships without stats until the next list.
@@ -214,7 +320,35 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   defense-in-depth, any record whose `worktreePath` resolves to the project folder** — the rm-fallback must
   never see the user's repo or an attached checkout, however a corrupt/hand-edited record got there), and
   `removeWorkspace(id)` (the awaited composition of the two, kept for callers/tests that want the whole
-  archive in one call).
+  archive in one call), and **`checkWorkspaceRemoval(ids)`** (async, four rows at a time: uncommitted
+  files from `git status --porcelain`, untracked included (`null` when any index entry is assume-unchanged or
+  skip-worktree, since those hide tracked edits from both status and `worktree remove`), and commits not on the push target — `null`
+  unless HEAD is attached to the recorded branch (detached commits would be unreachable once the worktree
+  and its reflog go) —
+  `countPushDivergence`, else commits on no remote-tracking ref, `0` only when no remote is configured; for
+  an origin whose push URL differs from its fetch URL, `countPushTargetDivergence` against the push target
+  alone, `null` while that target lacks the branch or its tip is unavailable (a fetch-side ref or the local
+  base's ancestry never clears a commit: a base cut from an unpushed local `main` contains the same
+  unpublished commits as the branch); and `movable`, `false` when `git worktree move` would refuse the
+  checkout for holding a submodule or being locked (`git worktree lock`, its `locked` file under the
+  worktree's git dir) — git's own preconditions, read without moving anything: a `modules`
+  directory under the worktree's git dir (`rev-parse --git-path modules`), or a gitlink in the index whose
+  checkout has a `.git` (git also checks that this `.git` resolves, so the test errs toward keeping); an
+  uninitialised gitlink moves fine, and an external checkout is never moved, so it is always `true`. One
+  `ls-files --stage -v` read feeds both the index-flag and gitlink tests. Any git failure or unknown id is
+  `null`, which callers treat as unsafe, never clean), and
+  **`stageWorktreeRemoval(ws)`** (`git worktree move` to a sibling path, returning `restore()` — move back,
+  checkout intact — and `discard()` — plain `git worktree remove`, so nothing is forced and there is no `rm`
+  fallback; `discard` is `false` only while git still lists the staged checkout as live, not prunable (a refusal, such as a dirty
+  checkout, deletes nothing; an unreadable list counts as one), and `true` once git has unregistered it, even
+  when a file it could not unlink stopped the delete partway: that checkout cannot be moved back, so the
+  leftover path is logged instead. `null` for Default, a record pointing at
+  the project folder, or a failed move; an external workspace's checkout is never ours to delete, so its
+  stage is a no-op). One per-workspace staging entry, raised synchronously before the first await, is both
+  the path reservation (`listExistingWorktrees` hides the staged paths and `openExistingWorktree` rejects
+  them) and the host's **removal fence**: **`assertWorkspaceAcceptsInput(id)`** throws `WORKSPACE_REMOVING`
+  while it stands. A failed move or a successful `restore()` drops it; a successful `discard()` keeps it,
+  because the archive follows, and `forgetWorkspace` drops it with the record. `restore()` refuses (`false`, checkout left at the staged path and logged) when the original path was recreated non-empty, since `git worktree move` would otherwise nest the checkout inside it).
 - **Default workspace (`kind: "default"`):** exactly one per project. `listWorkspaces` **ensures** it
   — find-or-create by `projectId`+`kind` (id a plain `randomUUID`; the `kind` field is the marker,
   never an id convention), **collapsing duplicates** defensively if out-of-band state churn ever
@@ -232,13 +366,20 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   = the repo's default branch via `git`'s `resolveDefaultBranch` (unborn-safe — its last fallback is
   `currentBranch`, so the literal `"HEAD"` never persists) — so Default's Changes measure like
   any workspace, degenerating to uncommitted work when the folder sits on the default branch itself.
-  Drift is **not** only a list-time discovery: `refreshUserOwnedWorkspace(workspaceId)` is the same
+  Drift is **not** only a list-time discovery: `syncWorkspaceBranch(workspaceId)` is the same
   re-sync **without** the diff-stat listing (an external workspace re-syncs only its `branch`, and an
   unreadable checkout is never persisted as a fake detached `HEAD`; nor is a git that timed out — a
   timeout is no answer, so the stored fields stay and only a warning is logged — unless the caller passes
   `{ strict: true }`, which rethrows instead (the `pr` push/PR/branch-action guards, which must not
-  validate against a stale stored branch) — and an existing Default is returned as stored for the same reason; unknown id / a managed workspace /
-  no drift → no save, no emit), which the host wires to `watch`'s **repo-metadata nudge** (host-mediated,
+  validate against a stale stored branch) — and an existing Default is returned as stored for the same reason.
+  A managed workspace adopts the live symbolic `HEAD` via `headBranchAt` (a file read; only a reftable repo
+  spawns `git symbolic-ref`, whose timeout keeps the stored branch, or rethrows under `strict`) — detached or
+  unreadable keeps the stored branch — keeping `baseBranch` and the display name and dropping `review`; a
+  rename never `git branch -m`s an adopted branch because it is not the own branch (see `renameWorkspace`),
+  while `renamed` stays untouched so `set_title` can still name the workspace. Adoption never re-points
+  siblings' `baseBranch`/`diffBase`: the old branch stays their base, and if it is gone they fail loudly rather
+  than diff against an unrelated branch; unknown id / no drift → no save, no emit; returns nothing), which the
+  host wires to `watch`'s **repo-metadata nudge** (host-mediated,
   `watch` has no `workspaces` edge — see [[submodule-server-watch]]). So a `git switch` in the Default
   workspace's terminal converges the rail, the top bar and the empty receipt live, instead of leaving
   them on the old branch until a manual project reload — including a switch that leaves the working tree
@@ -264,7 +405,9 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   `changedAt`). Every observation also advances an in-memory high-water mark: if work lands while the
   stored review is still open and a later refresh first reveals that it had already merged, the review
   writer flushes that coalesced stamp in the same save, so learning the merge cannot put newer work on the
-  shelf; `backfillWorkspaceActivity(id, at)` — sets the stamp only when the record has none and touches
+  shelf. `observedWorkspaceActivity(id)` reads that mark (`undefined` before any stamp this host lifetime),
+  so a caller can tell a stamp the review writer later flushes from work that arrived after it looked;
+  `backfillWorkspaceActivity(id, at)` — sets the stamp only when the record has none and touches
   no override (the upgrade path for records that predate the field); `recordWorkspaceHead(id)` — reads the
   record once (an out-of-band `workspaces.json` rewrite between two reads must not turn a removed
   workspace into a throw) and the worktree's `HEAD` sha and calls `recordWorkspaceActivity` when it differs from the last sha observed in
@@ -278,9 +421,9 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   provider refresh is silent while nothing moves, and **only while the record is still on the branch the
   lookup was made for** — a provider answer is a fact about a branch, and an external worktree can be
   switched during the seconds a lookup takes; for the same reason every persisted branch transition drops
-  the `review` snapshot — both user-owned folder-truth refresh and the managed workspace's one-time branch
-  rename — since a merged snapshot that outlived its branch would shelve the new branch and, being merged,
-  never be refreshed passively. Every writer emits
+  the `review` snapshot — both folder-truth refresh (including a managed workspace adopting a branch
+  checked out in a terminal) and the managed workspace's one-time branch rename — since a merged snapshot
+  that outlived its branch would shelve the new branch and, being merged, never be refreshed passively. Every writer emits
   the full-snapshot `updated`.
   `createWorkspace` and `openExistingWorktree` stamp `lastActiveAt` at creation so a brand-new row is
   live by construction. **Migration:** the host backfills records without a stamp from the newest chat's
@@ -295,7 +438,8 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   without it are treated as complete and never backfilled, so an upgrade cannot resurrect a default terminal
   the user previously closed. No layout revision participates.
 - **`ensureWorkspaceScratchDir(ws)`** — idempotent seed of the gitignored `WORKSPACE_CONTEXT_DIR`
-  scratch dir (mkdir + self-ignoring `*` `.gitignore`); the host calls it on **session create** for
+  scratch dir (mkdir + self-ignoring `*` `.gitignore`, through `shared`'s `seedArtifactsDir`, which owns the
+  hardening below; this function adds the missing-root check); the host calls it on **session create** for
   every workspace, so the Default workspace writes into the user's repo only when a chat actually
   starts there (worktree creation still seeds eagerly at create; this also self-heals a worktree
   whose scratch dir was deleted). Hardened, because in the Default workspace it runs against
@@ -309,6 +453,34 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   `O_EXCL` refuses to follow a symlink, but Windows' exclusive create (`CREATE_NEW`) follows the reparse
   point and would write outside the checkout. Seeding fills the gap, never overwrites (pinned by
   regression tests, the symlink one wherever the host may create symlinks).
+- **`resolveWorkspacePath(path)`** (**async**; the wire's `workspace.resolvePath`, v119) — the one answer to
+  "which open workspace holds this absolute path" for any client holding a path from outside the app's own
+  trees: desktop `thinkrail://` deep links now, terminal path links next, and they reuse it rather than
+  match roots themselves. Stored roots keep their `path.resolve` spelling (architecture Decision 22), so a
+  link spelled `/private/tmp/…` for a root stored as `/tmp/…`, or a real path a tool reports for a project
+  opened through a symlinked folder, never matches as a string; the match is made on real paths instead.
+  The target is `realpath`ed — when it does not exist, its nearest existing ancestor is and the rest is
+  re-appended, so a missing file still names its workspace and the client reports the failed read — and so
+  is each candidate root, once per call, all through `fs/promises`, so many workspaces never block the event
+  loop; a root that fails `realpath` is skipped. Candidates are the records of every open project
+  (`listProjects`: user-owned kinds and the Chats container's chats included, `deletionPending` excluded),
+  plus the folder of an open repository project whose Default was never ensured, which `listWorkspaces`
+  ensures only when it wins. Containment is a path prefix on the real root (never a same-prefix sibling);
+  spellings that differ only in case match only when the root's file system folds case — realpath need not
+  canonicalize case — probed by `stat`ing a case-swapped spelling of the root's deepest lettered component
+  and comparing device and inode. The longest real root wins (a nested project or a worktree inside another
+  folder over its parent); an exact tie keeps the first in open-project order. The answer is
+  `{ workspaceId, projectId, relativePath }` with a POSIX `relativePath` under the real root, or `null` for a
+  non-absolute path, any `..` segment (never followed), a path into `.git`, a root itself, or no containing
+  open workspace. It reads no file and grants nothing: opening stays `fs.readFile`'s containment check.
+  **`matchWorkspacePaths(paths)`** is the side-effect-free batch core both answers share: per path, in order,
+  `{ project, workspace, relativePath }` (a `WorkspacePathOwner`; `workspace` is `null` for an open
+  repository project whose Default was never ensured) or `null` under the same rules. A batch lists the
+  candidates, `realpath`s each root and probes each root's case folding once, however many paths it holds.
+  It never ensures, creates or provisions anything; `resolveWorkspacePath` is the one caller that ensures the
+  Default it won. The terminal's link lookup (`terminal.resolvePaths`, composed by `host`) runs every path a
+  printed candidate could mean through it and keeps only answers owned by the terminal's own workspace, so a
+  deep link and a terminal link can never disagree about which workspace a path belongs to.
 - **Lifecycle events:** every membership mutation — `createWorkspace` (`created`), `renameWorkspace`
   (`updated`, the agent's `set_title` included since it goes through it), `forgetWorkspace`
   (`removed`) — emits a `WorkspaceLifecycleEvent` through an **injected publisher** (`setWorkspacePublisher`,
@@ -320,19 +492,29 @@ place as `kind: "external"` — outside the data dir, never created or mutated h
   Creations publish the same way through `setWorkspaceCreationPublisher` (`WorkspaceCreationEvent`:
   `changed` with the `WorkspaceCreation` view, `removed` with `WorkspaceCreationRemoved`); the host owns the
   handoff that turns a finished creation into a terminal and a chat, so this module never reaches `agent`.
-- **Public surface (barrel):** `createWorkspace`, `startWorkspaceCreation`, `awaitWorkspaceCreation`,
+- **Public surface (barrel):** `createWorkspace`, `createWorkspaceWithChat`, `HandedOff`,
+  `WorkspaceCreationStopped`, `startWorkspaceCreation`, `awaitWorkspaceCreation`,
   `listWorkspaceCreations`, `retryWorkspaceCreation`, `dismissWorkspaceCreation`,
   `interruptWorkspaceCreations`, `replayPendingHandoffs`, `stopWorkspaceCreations`,
   `setWorkspaceCreationHandoff`, `CreationHandoff`,
   `setWorkspaceCreationPublisher`, `WorkspaceCreationEvent`, `creationOwnsPath`, `listExistingWorktrees`,
   `openExistingWorktree`,
-  `listWorkspaces`, `listWorkspaceRecords`, `listAllWorkspaceRecords`, `forgetWorkspace`,
-  `reclaimWorktree`, `removeWorkspace`,
-  `workspaceDiffStats`, `workspaceDiffKey`, `getWorkspace`, `renameWorkspace`, `refreshUserOwnedWorkspace`,
+  `listWorkspaces`, `listWorkspaceRecords`, `listAllWorkspaceRecords`, `resolveWorkspacePath`, `previewRefPaths`,
+  `matchWorkspacePaths`, `WorkspacePathOwner`, `forgetWorkspace`,
+  `reclaimWorktree`, `removeWorkspace`, `checkWorkspaceRemoval`, `stageWorktreeRemoval`,
+  `assertWorkspaceAcceptsInput`,
+  `workspaceDiffStats`, `workspaceDiffKey`, `getWorkspace`, `renameWorkspace`, `syncWorkspaceBranch`, `branchMoveOwed`,
   `completeInitialTerminalReservation`, `ensureWorkspaceScratchDir`, `setWorkspacePublisher`,
   `WorkspaceLifecycleEvent`, `setWorkspaceDiffBase`, `setWorkspaceSkillOverride`,
-  `setWorkspaceSubagentsOverride`, `setWorkspaceSubagentMaxConcurrent`, `recordWorkspaceActivity`, `backfillWorkspaceActivity`,
-  `recordWorkspaceHead`, `seedWorkspaceHead`, `settleWorkspace`, `unsettleWorkspace`, `setWorkspaceReview`.
+  `setWorkspaceSubagentsOverride`, `setWorkspaceSubagentMaxConcurrent`, `recordWorkspaceActivity`,
+  `observedWorkspaceActivity`, `backfillWorkspaceActivity`,
+  `recordWorkspaceHead`, `seedWorkspaceHead`, `settleWorkspace`, `unsettleWorkspace`, `setWorkspaceReview`,
+  `managedWorktreeRoots`, `setWorktreeDirectoryResolver`,
+  `chatsRoot`, `isUnderChatsRoot`, `isChatsContainer`, `isChatWorkspace`,
+  `isChatsContainerId`, `isChatWorkspaceId`, `resetChatIdCache`, `ensureChatsContainer`,
+  `createChatRecord`, `chatWorkspaces`, `getChatWorkspace`, `markChatDeletionPending`,
+  `recordChatContinuation`, `dropChatRecord`, `setChatPublishers`, `assertNotChatsContainer`,
+  `assertNotChatWorkspace`.
 - **Allowed deps:** `projects` (repo lookup), `git` (the runner), `persistence`, `log`; `contracts`;
-  `@thinkrail/shared/paths` (the scratch-dir path convention), `@thinkrail/shared/codedError`; Node.
+  `@thinkrail/shared/artifactsDir` (the scratch-dir seeding), `@thinkrail/shared/codedError`; Node.
 - **Forbidden:** `host`; reaching into another feature's internals (use its barrel).

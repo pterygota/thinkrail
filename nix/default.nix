@@ -58,9 +58,13 @@ let
     cp -r ${web}/. apps/web/dist/
   '';
   desktopLibraries = toolchain.runtimeLibraries;
+  desktopTools = [
+    pkgs.libnotify
+    pkgs.zenity
+  ];
 in
 {
-  inherit toolchain desktopLibraries;
+  inherit toolchain desktopLibraries desktopTools;
   thinkrail-cli = pkgs.stdenvNoCC.mkDerivation (
     common
     // {
@@ -125,7 +129,7 @@ in
       '';
       preFixup = ''
         makeWrapper $out/lib/thinkrail/bin/launcher $out/bin/thinkrail-desktop \
-          --prefix PATH : ${runtimePath} "''${gappsWrapperArgs[@]}"
+          --prefix PATH : ${runtimePath}:${lib.makeBinPath desktopTools} "''${gappsWrapperArgs[@]}"
       '';
       meta = common.meta // {
         mainProgram = "thinkrail-desktop";

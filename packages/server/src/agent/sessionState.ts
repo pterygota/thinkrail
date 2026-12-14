@@ -1,10 +1,14 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import type {
-	AgentMessage,
-	AgentSettlement,
-	ExtUiRequest,
-	SessionCompletion,
-	SessionState,
+import {
+	type AgentMessage,
+	type AgentSettlement,
+	type AssistantMessage,
+	CHAT_HANDOFF_CUSTOM_TYPE,
+	type ExtUiRequest,
+	isToolResponsePending,
+	readToolResponseMessage,
+	type SessionCompletion,
+	type SessionState,
 } from "@thinkrail/contracts";
 import type { InteractiveTools } from "../extensions";
 import { awaitingToolCallId } from "./toolResponses";
@@ -44,7 +48,7 @@ function customMessage(entry: Extract<SessionEntry, { type: "custom_message" }>)
 		display: entry.display,
 		...(entry.details !== undefined ? { details: entry.details } : {}),
 		timestamp: Date.parse(entry.timestamp),
-	} as AgentMessage;
+	};
 }
 
 export function sessionStateMessages(entries: readonly SessionEntry[]): AgentMessage[] {
@@ -55,14 +59,97 @@ export function sessionStateMessages(entries: readonly SessionEntry[]): AgentMes
 	});
 }
 
-function latestUser(
+function compactResponseDetails(message: unknown) {
+	const response = readToolResponseMessage(message);
+	return response ? { toolCallId: response.toolCallId, response: null, result: null } : undefined;
+}
+
+function compactStateMessage(message: AgentMessage): AgentMessage {
+	switch (message.role) {
+		case "user":
+		case "system":
+			return { role: message.role, content: "", timestamp: message.timestamp };
+		case "assistant":
+			return {
+				role: message.role,
+				content: Array.isArray(message.content)
+					? message.content
+							.filter((block) => block?.type === "toolCall")
+							.map(({ type, id, name }) => ({ type, id, name, arguments: {} }))
+					: [],
+				stopReason: message.stopReason,
+				timestamp: message.timestamp,
+			} as AssistantMessage;
+		case "toolResult":
+			return {
+				role: message.role,
+				toolCallId: message.toolCallId,
+				toolName: message.toolName,
+				content: [],
+				details: isToolResponsePending(message.details) ? { kind: "ack" } : null,
+				isError: message.isError,
+				timestamp: message.timestamp,
+			};
+		case "custom":
+			return {
+				role: message.role,
+				customType: message.customType,
+				content: "",
+				display: message.display,
+				details: compactResponseDetails(message),
+				timestamp: message.timestamp,
+			};
+		case "bashExecution":
+			return { ...message, command: "", output: "" };
+		case "branchSummary":
+		case "compactionSummary":
+			return { ...message, summary: "" };
+		default:
+			return message;
+	}
+}
+
+export function diskStateEntries(entries: readonly SessionEntry[]): SessionEntry[] {
+	const lastUser = entries.findLastIndex(
+		(entry) => entry.type === "message" && entry.message.role === "user",
+	);
+	return entries.slice(Math.max(0, lastUser)).flatMap((entry): SessionEntry[] => {
+		const base = { id: entry.id, parentId: null, timestamp: entry.timestamp };
+		if (entry.type === "message") {
+			return [
+				{ ...base, timestamp: "", type: "message", message: compactStateMessage(entry.message) },
+			];
+		}
+		if (entry.type === "custom_message") {
+			return [
+				{
+					...base,
+					type: "custom_message",
+					customType: entry.customType,
+					content: "",
+					display: entry.display,
+					details: compactResponseDetails(customMessage(entry)),
+				},
+			];
+		}
+		return [];
+	});
+}
+
+/** Host messages that open a run as a user prompt does: a continued chat's first turn answers its handoff. */
+const RUN_OPENING_CUSTOM_TYPES: ReadonlySet<string> = new Set([CHAT_HANDOFF_CUSTOM_TYPE]);
+
+function opensRun(entry: SessionEntry | undefined): entry is SessionEntry {
+	if (entry?.type === "message") return (entry.message as MessageView).role === "user";
+	return entry?.type === "custom_message" && RUN_OPENING_CUSTOM_TYPES.has(entry.customType);
+}
+
+function latestRunStart(
 	entries: readonly SessionEntry[],
-): { entry: MessageEntry; index: number } | null {
+): { entry: SessionEntry; index: number } | null {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
-		if (entry?.type === "message" && (entry.message as MessageView).role === "user") {
-			return { entry, index };
-		}
+		if (opensRun(entry)) return { entry, index };
 	}
 	return null;
 }
@@ -134,7 +221,7 @@ function toolResponseInput(toolCallId: string): SessionState["needsInput"] {
 }
 
 export function deriveSessionState(inputs: SessionStateInputs): SessionState {
-	const turn = latestUser(inputs.entries);
+	const turn = latestRunStart(inputs.entries);
 	const runId = turn?.entry.id ?? null;
 	let needsInput: SessionState["needsInput"] = null;
 	if (inputs.pendingDialog !== null) {

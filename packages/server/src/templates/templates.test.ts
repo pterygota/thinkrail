@@ -10,10 +10,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { errorCodeOf } from "@thinkrail/shared/codedError";
 import {
 	deleteTemplate,
 	getTemplate,
-	isValidTemplateName,
 	listTemplates,
 	MAX_TEMPLATE_BYTES,
 	saveTemplate,
@@ -21,7 +21,19 @@ import {
 	templateDirs,
 } from "./templates";
 
-const INVALID_NAMES = ["../x", "a/b", "a\\b", ".hidden", "", "a:b", ":b", "a:"];
+const INVALID_NAMES = [
+	"../x",
+	"a/b",
+	"a\\b",
+	".hidden",
+	"",
+	"a:b",
+	":b",
+	"a:",
+	"NUL",
+	"con .notes",
+	"COM¹",
+];
 
 let root: string;
 let globalDir: string;
@@ -50,20 +62,6 @@ describe("templateDirs", () => {
 		const result = templateDirs(undefined, "/some/agent-dir");
 		expect(result.projectDir).toBeUndefined();
 	});
-});
-
-describe("isValidTemplateName", () => {
-	for (const name of INVALID_NAMES) {
-		test(`rejects ${JSON.stringify(name)}`, () => {
-			expect(isValidTemplateName(name)).toBe(false);
-		});
-	}
-
-	for (const name of ["greet", "My_Template-2", "a", "foo.bar", "my template"]) {
-		test(`accepts ${JSON.stringify(name)}`, () => {
-			expect(isValidTemplateName(name)).toBe(true);
-		});
-	}
 });
 
 describe("saveTemplate -> listTemplates -> getTemplate", () => {
@@ -136,6 +134,34 @@ describe("saveTemplate -> listTemplates -> getTemplate", () => {
 		expect(getTemplate(dirs, "dup", "global").content).toBe("second version");
 	});
 
+	test("a create save refuses an existing template of that scope, coded, and leaves it untouched", () => {
+		saveTemplate(dirs, "global", "dup", "first version");
+		let code: unknown;
+		try {
+			saveTemplate(dirs, "global", "dup", "second version", { create: true });
+		} catch (error) {
+			code = errorCodeOf(error);
+		}
+		expect(code).toBe("TEMPLATE_EXISTS");
+		expect(getTemplate(dirs, "dup", "global").content).toBe("first version");
+		expect(saveTemplate(dirs, "project", "dup", "project version", { create: true }).content).toBe(
+			"project version",
+		);
+	});
+
+	test("a create save never overwrites a name that differs only in case on a case-insensitive disk", () => {
+		saveTemplate(dirs, "global", "standup", "original");
+		const caseInsensitive = existsSync(join(dirs.globalDir, "STANDUP.md"));
+		let code: unknown;
+		try {
+			saveTemplate(dirs, "global", "Standup", "replacement", { create: true });
+		} catch (error) {
+			code = errorCodeOf(error);
+		}
+		if (caseInsensitive) expect(code).toBe("TEMPLATE_EXISTS");
+		expect(readFileSync(join(dirs.globalDir, "standup.md"), "utf-8")).toBe("original");
+	});
+
 	test("saveTemplate rejects malformed frontmatter before writing anything (no orphan file)", () => {
 		const badContent = "---\nbad: [unterminated\n---\nbody";
 
@@ -202,6 +228,15 @@ describe("listTemplates precedence + freshness", () => {
 	test("skips dot-leading filenames entirely (list/get parity: the gate would reject the name too)", () => {
 		mkdirSync(globalDir, { recursive: true });
 		writeFileSync(join(globalDir, ".hidden.md"), "sneaky");
+		saveTemplate(dirs, "global", "visible", "shown");
+
+		expect(listTemplates(dirs).map((t) => t.name)).toEqual(["visible"]);
+	});
+
+	test("skips Windows device-named files (list/get parity: the gate would reject the name too)", () => {
+		mkdirSync(globalDir, { recursive: true });
+		for (const file of ["NUL.md", "con.notes.md", "com1 .md"])
+			writeFileSync(join(globalDir, file), "x");
 		saveTemplate(dirs, "global", "visible", "shown");
 
 		expect(listTemplates(dirs).map((t) => t.name)).toEqual(["visible"]);

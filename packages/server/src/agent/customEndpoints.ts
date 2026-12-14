@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import {
 	CUSTOM_ENDPOINT_ID_PREFIX,
 	type CustomEndpoint,
+	type CustomEndpointApi,
 	type CustomEndpointDraft,
 	type CustomEndpointModel,
 	type CustomEndpointProbe,
@@ -25,7 +26,7 @@ import {
 
 const log = logger("agent");
 
-const API = "openai-completions";
+const DEFAULT_API: CustomEndpointApi = "openai-completions";
 const NO_KEY = "thinkrail-no-key";
 const LIST_TIMEOUT_MS = 5_000;
 const DETAIL_TIMEOUT_MS = 3_000;
@@ -39,12 +40,17 @@ const COMPAT = {
 } as const;
 const OUTPUT_LIMITS = { min: 256, max: 16_384 } as const;
 const CHAT_MODES = new Set(["chat", "completion", "responses"]);
-const MANAGED_MODEL_FIELDS = ["contextWindow", "maxTokens", "reasoning", "input"] as const;
+const MANAGED_MODEL_FIELDS = ["maxTokens", "reasoning", "input"] as const;
+const CHAT_TEMPLATE_THINKING = "qwen-chat-template";
 
 type Json = Record<string, unknown>;
 
 function isObject(value: unknown): value is Json {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isApi(value: unknown): value is CustomEndpointApi {
+	return value === "openai-completions" || value === "openai-responses";
 }
 
 function positiveInt(value: unknown): number | null {
@@ -68,8 +74,9 @@ export function parseBaseUrl(raw: string): string | null {
 	if (url.username || url.password || url.search) return null;
 	url.hash = "";
 	url.pathname =
-		url.pathname.replace(/\/+$/, "").replace(/\/(chat\/completions|completions|models)$/, "") ||
-		"/";
+		url.pathname
+			.replace(/\/+$/, "")
+			.replace(/\/(chat\/completions|completions|responses|models)$/, "") || "/";
 	return url.toString().replace(/\/+$/, "");
 }
 
@@ -155,6 +162,7 @@ export function parseModelList(payload: unknown): CustomEndpointModel[] | null {
 			reasoning: null,
 			vision: input.length > 0 ? input.includes("image") : null,
 			tools: null,
+			chatTemplateThinking: null,
 		});
 	}
 	return models;
@@ -164,12 +172,12 @@ async function enrichLlamaCpp(root: string, key: string | undefined) {
 	const props = await detail(`${root}/props`, key);
 	if (!isObject(props) || !isObject(props.default_generation_settings)) return undefined;
 	const caps = isObject(props.chat_template_caps) ? props.chat_template_caps : {};
+	const templateThinking =
+		typeof props.chat_template === "string" && props.chat_template.includes("enable_thinking");
 	return {
 		contextWindow: positiveInt(props.default_generation_settings.n_ctx),
-		reasoning:
-			typeof props.chat_template === "string" && props.chat_template.includes("enable_thinking")
-				? true
-				: null,
+		reasoning: templateThinking ? true : null,
+		chatTemplateThinking: templateThinking ? true : null,
 		tools: typeof caps.supports_tools === "boolean" ? caps.supports_tools : null,
 	};
 }
@@ -180,6 +188,32 @@ function ollamaContext(parameters: unknown): number | null {
 	return match ? positiveInt(Number(match[1])) : null;
 }
 
+function ollamaInfoContext(modelInfo: unknown): number | null {
+	if (!isObject(modelInfo)) return null;
+	const architecture = modelInfo["general.architecture"];
+	if (typeof architecture === "string") {
+		const reported = positiveInt(modelInfo[`${architecture}.context_length`]);
+		if (reported !== null) return reported;
+	}
+	let found: number | null = null;
+	for (const [key, value] of Object.entries(modelInfo)) {
+		if (!/^[^.]*\.context_length$/.test(key)) continue;
+		const length = positiveInt(value);
+		if (length === null) continue;
+		if (found !== null && found !== length) return null;
+		found = length;
+	}
+	return found;
+}
+
+function isOllamaCloudEndpoint(root: string): boolean {
+	try {
+		return new URL(root).hostname === "ollama.com";
+	} catch {
+		return false;
+	}
+}
+
 async function enrichOllama(
 	root: string,
 	key: string | undefined,
@@ -187,6 +221,7 @@ async function enrichOllama(
 ): Promise<CustomEndpointModel[] | undefined> {
 	const version = await detail(`${root}/api/version`, key);
 	if (!isObject(version) || typeof version.version !== "string") return undefined;
+	const honorsReportedContext = isOllamaCloudEndpoint(root);
 	const shown = await Promise.all(
 		models.map(async (model, index) => {
 			if (index >= MAX_DETAIL_PROBES) return model;
@@ -196,7 +231,10 @@ async function enrichOllama(
 			if (!capabilities.includes("completion")) return null;
 			return {
 				...model,
-				contextWindow: model.contextWindow ?? ollamaContext(show.parameters),
+				contextWindow:
+					model.contextWindow ??
+					ollamaContext(show.parameters) ??
+					(honorsReportedContext ? ollamaInfoContext(show.model_info) : null),
 				reasoning: capabilities.includes("thinking"),
 				vision: capabilities.includes("vision"),
 				tools: capabilities.includes("tools"),
@@ -232,6 +270,7 @@ async function enrich(
 			...model,
 			contextWindow: llama.contextWindow ?? model.contextWindow,
 			reasoning: model.reasoning ?? llama.reasoning,
+			chatTemplateThinking: model.chatTemplateThinking ?? llama.chatTemplateThinking,
 			tools: model.tools ?? llama.tools,
 		}));
 	if (lmStudio)
@@ -297,13 +336,16 @@ function readModel(raw: unknown, overrides: Json): CustomEndpointModel | undefin
 	if (!isObject(raw) || typeof raw.id !== "string" || raw.id === "") return undefined;
 	const override = overrides[raw.id];
 	const model = isObject(override) ? { ...raw, ...override } : raw;
+	const compat = isObject(override) && isObject(override.compat) ? override.compat : raw.compat;
 	return {
 		id: raw.id,
-		contextWindow: positiveInt(model.contextWindow),
+		contextWindow: positiveInt(raw.contextWindow),
 		maxTokens: positiveInt(model.maxTokens),
 		reasoning: typeof model.reasoning === "boolean" ? model.reasoning : null,
 		vision: Array.isArray(model.input) ? strings(model.input).includes("image") : null,
 		tools: null,
+		chatTemplateThinking:
+			isObject(compat) && compat.thinkingFormat === CHAT_TEMPLATE_THINKING ? true : null,
 	};
 }
 
@@ -315,7 +357,7 @@ function providersOf(config: Node | undefined): Json {
 function readEndpoints(config: Node | undefined): CustomEndpoint[] {
 	return Object.entries(providersOf(config)).flatMap(([id, provider]) => {
 		if (!isCustomEndpointId(id) || !isObject(provider)) return [];
-		if (provider.api !== API || typeof provider.baseUrl !== "string") return [];
+		if (!isApi(provider.api) || typeof provider.baseUrl !== "string") return [];
 		if (!parseBaseUrl(provider.baseUrl) || !Array.isArray(provider.models)) return [];
 		const overrides = isObject(provider.modelOverrides) ? provider.modelOverrides : {};
 		const apiKey = typeof provider.apiKey === "string" ? provider.apiKey : undefined;
@@ -324,6 +366,7 @@ function readEndpoints(config: Node | undefined): CustomEndpoint[] {
 				id,
 				name: typeof provider.name === "string" && provider.name ? provider.name : id,
 				baseUrl: provider.baseUrl,
+				api: provider.api,
 				hasApiKey: apiKey !== undefined && apiKey !== NO_KEY,
 				models: provider.models.flatMap((model) => readModel(model, overrides) ?? []),
 			},
@@ -370,6 +413,8 @@ function validateDraft(draft: CustomEndpointDraft): void {
 		throw new Error("That server is no longer in models.json. Reload and retry.");
 	if (draft.apiKey !== undefined && typeof draft.apiKey !== "string")
 		throw new Error("The API key must be text.");
+	if (draft.api !== undefined && !isApi(draft.api))
+		throw new Error("Choose the Chat Completions or Responses API.");
 	if (!draft.name.trim()) throw new Error("Name the server.");
 	if (!parseBaseUrl(draft.baseUrl))
 		throw new Error("Enter a full http:// or https:// address without credentials or a query.");
@@ -383,19 +428,33 @@ function validateDraft(draft: CustomEndpointDraft): void {
 		ids.add(model.id);
 		if (!isCount(model.contextWindow) || !isCount(model.maxTokens))
 			throw new Error("Model limits must be whole numbers.");
-		if (!isFlag(model.reasoning) || !isFlag(model.vision))
+		if (
+			!isFlag(model.reasoning) ||
+			!isFlag(model.vision) ||
+			!isFlag(model.chatTemplateThinking ?? null)
+		)
 			throw new Error("Model capabilities must be on or off.");
 	}
 }
 
-function maxTokensFor(model: CustomEndpointModel): number | null {
-	const context = model.contextWindow;
+function maxTokensFor(model: CustomEndpointModel, userContext: number | null): number | null {
+	const context =
+		model.contextWindow === null ? null : Math.max(model.contextWindow, userContext ?? 0);
 	if (model.maxTokens !== null && (context === null || model.maxTokens < context))
 		return model.maxTokens;
 	return context === null ? null : defaultMaxTokens(context);
 }
 
-function modelConfig(model: CustomEndpointModel, previous: Json | undefined): Json {
+function userContextWindow(overrides: unknown, id: string): number | null {
+	const override = isObject(overrides) ? overrides[id] : undefined;
+	return isObject(override) ? positiveInt(override.contextWindow) : null;
+}
+
+function modelConfig(
+	model: CustomEndpointModel,
+	previous: Json | undefined,
+	userContext: number | null,
+): Json {
 	const next: Json = {
 		...(previous ?? {}),
 		id: model.id,
@@ -406,15 +465,25 @@ function modelConfig(model: CustomEndpointModel, previous: Json | undefined): Js
 	else next.reasoning = model.reasoning;
 	if (model.vision === null) delete next.input;
 	else next.input = model.vision ? ["text", "image"] : ["text"];
-	const maxTokens = maxTokensFor(model);
+	const maxTokens = maxTokensFor(model, userContext);
 	if (model.contextWindow === null) delete next.contextWindow;
 	else next.contextWindow = model.contextWindow;
 	if (maxTokens === null) delete next.maxTokens;
 	else next.maxTokens = maxTokens;
+	const compat = isObject(next.compat) ? { ...next.compat } : {};
+	if (model.chatTemplateThinking === true) compat.thinkingFormat = CHAT_TEMPLATE_THINKING;
+	else if (model.chatTemplateThinking === false && compat.thinkingFormat === CHAT_TEMPLATE_THINKING)
+		delete compat.thinkingFormat;
+	if (Object.keys(compat).length > 0) next.compat = compat;
+	else delete next.compat;
 	return next;
 }
 
-function withoutManagedOverrides(overrides: unknown, ids: Set<string>): Json | undefined {
+function withoutManagedOverrides(
+	overrides: unknown,
+	ids: Set<string>,
+	thinkingIds: Set<string>,
+): Json | undefined {
 	if (!isObject(overrides)) return undefined;
 	const next: Json = {};
 	for (const [id, override] of Object.entries(overrides)) {
@@ -424,6 +493,11 @@ function withoutManagedOverrides(overrides: unknown, ids: Set<string>): Json | u
 		}
 		const kept: Json = { ...override };
 		for (const field of MANAGED_MODEL_FIELDS) delete kept[field];
+		if (thinkingIds.has(id) && isObject(kept.compat)) {
+			const { thinkingFormat: _managed, ...compat } = kept.compat;
+			if (Object.keys(compat).length > 0) kept.compat = compat;
+			else delete kept.compat;
+		}
 		if (Object.keys(kept).length > 0) next[id] = kept;
 	}
 	return Object.keys(next).length > 0 ? next : undefined;
@@ -464,19 +538,46 @@ function providerConfig(draft: CustomEndpointDraft, previous: Json | undefined):
 	const previousModels = new Map<string, Json>();
 	for (const model of Array.isArray(previous?.models) ? previous.models : [])
 		if (isObject(model) && typeof model.id === "string") previousModels.set(model.id, model);
+	const api = draft.api ?? (isApi(previous?.api) ? previous.api : DEFAULT_API);
+	if (
+		previous !== undefined &&
+		api !== previous.api &&
+		draft.models.some((model) => {
+			const pinned = previousModels.get(model.id)?.api;
+			return typeof pinned === "string" && pinned !== api;
+		})
+	)
+		throw new Error(
+			"Some selected models have a different API in models.json. Update their api fields there before switching this server's API.",
+		);
+	const compat =
+		api === DEFAULT_API && previous?.api !== api
+			? { ...COMPAT, ...(isObject(previous?.compat) ? previous.compat : {}) }
+			: previous?.compat;
 	const next: Json = {
 		...(previous ?? {}),
 		name: draft.name.trim(),
 		baseUrl,
-		api: API,
+		api,
 		apiKey: draft.apiKey === undefined ? (previousKey ?? NO_KEY) : draft.apiKey.trim() || NO_KEY,
-		compat: previous === undefined ? { ...COMPAT } : previous.compat,
-		models: draft.models.map((model) => modelConfig(model, previousModels.get(model.id))),
+		compat,
+		models: draft.models.map((model) =>
+			modelConfig(
+				model,
+				previousModels.get(model.id),
+				userContextWindow(previous?.modelOverrides, model.id),
+			),
+		),
 	};
 	if (next.compat === undefined) delete next.compat;
 	const overrides = withoutManagedOverrides(
 		previous?.modelOverrides,
 		new Set(draft.models.map((model) => model.id)),
+		new Set(
+			draft.models
+				.filter((model) => typeof model.chatTemplateThinking === "boolean")
+				.map((m) => m.id),
+		),
 	);
 	if (overrides) next.modelOverrides = overrides;
 	else delete next.modelOverrides;

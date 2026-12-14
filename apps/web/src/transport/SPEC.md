@@ -24,9 +24,12 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   avoid claiming an addressed feature for an independently shipped older client that cannot render it), **reconnect-safe unresolved requests** — a
   frame that was in flight when its socket died returns to the queue and is replayed under the same request id,
   while the host deduplicates `(clientKey, requestId)`, so an accepted mutation cannot become a false failure or
-  execute twice —, the two frames that are this side's half of that bargain — **`{ ack: [id] }` receipts**
+  execute twice —, the **frame cap** (a request whose frame exceeds `WS_MAX_FRAME_BYTES` in UTF-8 bytes is
+  rejected with a `RequestError` coded `FRAME_TOO_LARGE` before it enters `pending`: the host would close
+  the socket on it, taking every open request along, and replay would resend it on every reconnect — #671;
+  a frame at most a third of the cap in UTF-16 code units is never encoded to measure it), the two frames that are this side's half of that bargain — **`{ ack: [id] }` receipts**
   (every response read is acknowledged, batched on a microtask; until one arrives the host must assume the reply
-  died with the socket and keep it replayable; a request whose own deadline fires while connected is acknowledged
+  died with the socket and keep it replayable; a sent request whose own deadline fires while connected is acknowledged
   too, which tells the host to abandon it rather than hold its slot for a reply nobody awaits — offline, the next
   `resume` already omits it, so nothing is queued during an outage) and the **`{ resume: [ids] }` reconciliation** sent on every
   (re)connect *before* the replays (the complete still-unresolved set, so the host releases everything else).
@@ -34,10 +37,14 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   response can, and the request it named is already gone from `pending`, so nothing would replay or re-ack it;
   `resume` repairs them all at once by restating the truth rather than confirming the confirmations —, channel
   `subscribe` with last-value replay for snapshots; append-only terminal data and the one-shot terminal
-  exit/detach + session-creation/deletion + `provider.changed` invalidation + addressed `feedback.interview` and `feedback.githubStar`
-  channels, plus scoped `session.resourcesChanged` invalidations and per-session `mcp.status` snapshots, are never cached or replayed to late
+  exit/detach + session-creation/deletion + `provider.changed` invalidation + addressed `feedback.interview`, `feedback.githubStar`
+  and `search.textResults` channels, plus scoped `session.resourcesChanged` invalidations and per-session `mcp.status` snapshots, are never cached or replayed to late
   subscribers. Resource metadata hydration belongs to the mounted chat integration, not replayed
-  invalidation payloads. Reconnect/backoff;
+  invalidation payloads. **Reconnect backoff** (`reconnectDelay`) starts at 0.5 s, doubles to a 10 s cap,
+  and resets only after a connection that stayed open for 5 s. Resetting on every successful open let a
+  socket that the host closed seconds after each welcome reconnect at 0.5 s for hours: that was the >16 MiB
+  reply loop the host SPEC's outbound-limit bullet records. Any future loop of that shape now degrades to one
+  attempt per 10 s, while a stable connection that drops still retries at once;
   `inferUrl` defaults to
   same-origin; **`httpBase()`** derives the host's HTTP origin
   from the WS `url` — for building host HTTP URLs like the `/files/<workspaceId>/<path>` worktree-file
@@ -59,7 +66,10 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   its MCP login cancellation) each row it held when the read was sent that the reply no longer lists and
   the store still holds, so a pushed full workspace snapshot or
   removal missed while disconnected (including a rename) cannot stay stale; rows that arrived after the
-  read was sent are never retired by it, and it adds no rows (creation stays with the push and backfill);
+  read was sent are never retired by it, and it adds no rows (creation stays with the push and backfill) — except to the Chats
+  container, whose list is its membership: a chat it lists that this surface does not hold is added
+  through `addWorkspace`, the `workspace.created` path (which refuses an id this surface saw removed), so
+  a chat another window started while this one was away appears;
   on a v104+ host it also re-reads `workspace.listCreations` (older hosts install an empty set), first
   re-listing the watched creation's project when the creation is gone, so a create that finished while
   disconnected lands on its workspace instead of racing the list refresh;
@@ -107,11 +117,17 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   This dispatch barrier preserves cross-message order and the store's transcript-revision fence while still
   collapsing consecutive stream frames. All subscriptions happen once at init, never in component effects);
   `errorText.ts` (**`errorText(err, fallback?)`** — normalizes a rejected `request` (the host's error
-  string / a timeout / a thrown non-Error) into a short, display-ready line for an error turn/notice);
-  `requestError.ts` (**`RequestError`** + **`wsErrorCode(err)`** — a rejection that carries the host's named
-  `WsResponse.errorCode`. A coded response rejects with a `RequestError`, a request that outlives its
-  `timeoutMs` with a **`RequestTimeoutError`** (the host may still finish it — a long install dialog says
-  "check the list" rather than "nothing happened"), and an unnamed host error with a plain `Error`, so *having*
+  string / a timeout / a thrown non-Error) into a short, display-ready line for an error turn/notice. A
+  coded error whose `errorDetail` `(code, reason)` is in its static table renders `t(key, params)` in the
+  current language; anything else — an unknown reason, no detail, an uncoded error — keeps the host's
+  message. The table is typed from `WsErrorReasons`, so every reason the host can send needs a key, and its
+  literal keys keep `check:i18n`'s reference scan complete);
+  `requestError.ts` (**`RequestError`** + **`wsErrorCode(err)`** / module-internal `wsErrorDetail(err)` — a
+  rejection that carries the host's named `WsResponse.errorCode` and optional `errorDetail`. A coded
+  response rejects with a `RequestError`, a request that outlives its
+  `timeoutMs` with a **`RequestTimeoutError`** (a sent request may still finish on the host — a long install dialog says
+  "check the list" rather than "nothing happened"), a frame over the cap with a `RequestError` coded
+  `FRAME_TOO_LARGE` that this side names itself, and an unnamed host error with a plain `Error`, so *having*
   a code is exactly how a caller tells "this specific failure" from "the read failed"); `skillLoad.ts` (the one app-integration coordinator for session
   resource loads: single-flight `workspace.watchReady` per workspace; unless the watcher was already known
   ready, fold the conservative `skillChange: "unknown"` wildcard locally as a replay-safe fallback; capture
@@ -137,7 +153,11 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   and connection generation, including installation through `installMcpList` before dispatching the next
   request. This prevents an older list or mutation reply from overwriting newer configuration or live-chat
   membership. Only a plain read at the queue's tail is shared: a read requested after a queued mutation
-  must wait for that mutation and issue a fresh read, never reuse a pre-mutation read. Mutations are never
+  must wait for that mutation and issue a fresh read, never reuse a pre-mutation read. A read passed
+  `{ fresh: true }` (both functions take it) follows a write this queue never saw — a pi settings switch,
+  an OAuth sign-out — so it never shares a read already sent; it shares a read still queued, which is
+  sent after that write, so repeated Retries collapse into one queued read; later plain reads share the
+  fresh one; `watchMcpWorkspace(workspaceId, onRead, { fresh })` passes it to its reads. Mutations are never
   shared. The store's `selectMcpRead` installation token is captured at actual dispatch, not enqueue time,
   preserving authoritative session omission while retaining pushes that arrive during the request. Queued
   requests recheck MCP availability, workspace removal and their captured connection generation before
@@ -145,9 +165,22 @@ batches high-frequency Pi events without allowing later wire messages to overtak
   connection and deletion fences. A new connection starts independently of an older generation's tail,
   workspaces do not block one another, and failed requests reject their callers without poisoning the queue
   or preventing a retry. This queue is transient transport coordination, not a second state owner.
+  A request without a workspace never takes this path (it rejects unsent): the user-level servers a host at
+  `MCP_USER_SERVERS_PROTOCOL_VERSION` manages with no workspace open (**`supportsUserMcp`**) go through
+  **`requestUserMcpList(method, params)`** — `mcp.list`, user-scope `add` / `update` / `remove` and
+  `mcp.setUserServer`, typed to carry no `workspaceId` — serialized on its own tail by the same rules and
+  connection fence, but returning the result to its caller only: it never installs into
+  `mcpByWorkspace`, whose projections are per-workspace chat status a user list must not leak into, and
+  never waits on or blocks a workspace's tail.
   **`watchMcpWorkspace(workspaceId, onRead?)`** reads once and then re-reads with bounded backoff
-  (1 → 13 s, six attempts per streak) only while a live chat of that workspace still reports a server
-  `starting`. The host's `mcpSessions.capture` continues after its caller times out and eventually publishes
+  (`MCP_STARTING_POLL_MS`: 1 → 13 s, six attempts per streak) only while a live chat of that workspace
+  still reports a server `starting`. **`watchMcpChatReload(workspaceId)`** spends the same schedule while
+  MCP Settings waits for a live chat to reload into `/mcp` after pi's MCP client is switched on: fresh
+  reads, and the budget restarts (re-reading at once, or right after a read in flight) when the set of
+  chats holding MCP status in `mcpByWorkspace` changes — a chat joins it only once it owns MCP, which a
+  reload announces with its first status — or when `session.resourcesChanged` names a chat outside that
+  set, as its disposal does. Neither is a signal a list probe sustains: a probe republishes status only
+  for chats already in the set, and retires a chat that lost MCP once. The host's `mcpSessions.capture` continues after its caller times out and eventually publishes
   the settled status, including a connected edge; the bounded browser poll remains a refresh helper, not
   the sole completion path. The streak budget resets once nothing is starting; disposal cancels the timer
   and suppresses late watcher callbacks. Independent watchers share reads only under the tail rule above.
@@ -162,15 +195,27 @@ can look like frames) over fire-and-forget `client.reportError` — only to a ho
 `CLIENT_ERROR_REPORT_PROTOCOL_VERSION` (v90); reports raised before the welcome wait for it (≤ 10 queued), and a
 page sends at most 50. Each report carries the PostHog chunk ids (≤ 20) that the release build's
 injected `_posthogChunkIds` registry assigns to URLs in its own stack, so uploaded maps resolve its frames.
+The browser's ResizeObserver loop notice (an `error` event with no error object and a `ResizeObserver loop`
+message) is not reported: it is not an exception and carries no stack, and the transcript raises it on most
+streaming frames (*Streaming response movement*, [[submodule-web-chat]]). Reporting it spent the page's
+budget within seconds, and each response flushed the pending pi-event batch early, doubling transcript
+renders and saturating a throttled main thread (#1668).
 The browser never scrubs or holds a vendor client: the host is the only sanitizer.
 `main.tsx` installs the listeners and injects the forwarder into `components`' error-boundary seam.
 
 - **Public surface (barrel):** `initTransport`, `getTransport`, `prewarmWorkspaceSkillLoad`, the three
   skill-load-safe session request wrappers, `errorText`, `RequestError`, `RequestTimeoutError`, `wsErrorCode`, `requestMcpList`,
-  `watchMcpWorkspace`, `ConnectionStatus`,
+  `requestUserMcpList` + `UserMcpListMethod`, `supportsUserMcp` (v125), `watchMcpWorkspace`,
+  `watchMcpChatReload`, `ConnectionStatus`,
   `TransportOptions`, `runHostUpdate`, `supportsHostUpdateRun`, `supportsPlanReview`,
   `supportsPlanSummaryGeneration`, `supportsChangeMutations`, `supportsRichAnchors`, `supportsTurnChanges`,
-  `supportsUserThemes`, `supportsFonts`, `supportsExtensionSettings`, `hostUrl`, `uploadUserFont`, `supportsToolResponses`, `respondToTool`,
+  `supportsUserThemes`, `supportsFonts`, `supportsExtensionSettings`, `supportsKeybindings`,
+  `updateKeybindings`, `supportsExtensionQuery`, `supportsSpeech`, `openSpeechSocket`,
+  `hostUrl`, `uploadUserFont`, `supportsChatAttachments`, `uploadPromptFiles`, `attachmentFailureText`,
+  `supportsToolResponses`, `respondToTool`,
+  `supportsTextSearch` (v112 — Find in Files asks `search.text` and listens on `search.textResults` only of a
+  host that serves them; against an older host the palette hides the command and the window opened by the
+  chord says the host needs an update),
   `installClientErrorReporting`, `reportClientError`, `clientErrorReport`. `respondToTool(sessionId,
   toolCallId, response)` is the one place a tool response leaves the client (chat and plan page both use
   it): it sends `session.respondToTool` to a v93+ host and the retired `session.answerQuestion` below
@@ -178,11 +223,38 @@ The browser never scrubs or holds a vendor client: the host is the only sanitize
   and `supportsHostUpdateRun` lets `Shell` inject it only for protocol v70+; `supportsUserThemes` (v92) is
   exported because `Shell` must drop user themes (cached or from an earlier host) once a host that cannot
   serve theme files has welcomed it; `supportsFonts` (v102) gates the same way for the font settings and the
-  custom-font snapshot (`fonts.list`, refreshed on every welcome and `fonts.changed`), and `uploadUserFont`
-  is the one binary upload — a `PUT` of the raw file to the host's `/fonts/` route with the upload guard
-  header, answered by that file's `UserFontFile` entry — while `hostUrl` resolves a host-relative path
-  (custom face URLs) against the endpoint; `supportsExtensionSettings` (v105) lets `ExtensionsSettings`
-  offer per-extension setting switches only to a host that stores `extensionSettings`; `supportsPlanReview` is exported
+  custom-font snapshot (`fonts.list`, refreshed on every welcome and `fonts.changed`). There are two binary
+  uploads, each a `PUT` of the raw file under its route's guard header ([[submodule-server-host]]):
+  `uploadUserFont` to `/fonts/`, answered by that file's `UserFontFile` entry, and
+  `uploadPromptFiles(workspaceId | null, files, { signal?, onCopied? })`, which hands a prompt's file
+  attachments to the host in order (`CHAT_ATTACHMENTS_PROTOCOL_VERSION`, v129, gated by
+  `supportsChatAttachments`): picked bytes to `/attachments/`, a pasted local path through
+  `attachments.copyLocal`. It reports each written path through `onCopied`, reuses a file's `copied` path
+  instead of sending it again (a retry after a partial failure makes no `name-2.ext`), stops between files
+  and aborts the `fetch` on `signal`. A socket request can't be withdrawn, so on `signal` the
+  `copyLocal` wait ends at once while the host's copy runs on: its late answer still reports the path
+  (and a blob answer read before the abort reports too), and a retry of that file meanwhile joins the
+  running copy (keyed by workspace and file id) instead of starting another. It answers the paths or throws `AttachmentUploadError` — a host
+  refusal code, a non-JSON answer's HTTP status, an unreachable host or a failed socket request — which
+  `attachmentFailureText` words from the catalog, always naming the file — while `hostUrl` resolves a host-relative path
+  (custom face URLs, and chat image references through `chat`'s `ChatMediaContext`) against the endpoint; `supportsExtensionSettings` (v105) lets `ExtensionsSettings`
+  offer per-extension setting switches only to a host that stores `extensionSettings`;
+  `supportsKeybindings` (`KEYBINDINGS_PROTOCOL_VERSION`, v123) gates the user's keybindings both ways —
+  `shell` ignores stored overrides below it — and `updateKeybindings(map)` is the one write: it resolves
+  `false` without sending to an older host (which would reject the unknown key), else sends the whole map as
+  one `settings.update { keybindings }` and resolves `true` once accepted, the store converging on the
+  `settings.changed` broadcast (no optimistic write); a host refusal rejects (`KEYBINDINGS_INVALID`); `supportsExtensionQuery` (v130) lets the shell's extension
+  panel body show its placeholder, and its `PanelHost` refuse a query locally, against a host without
+  `extension.query`.
+  `refreshExtensionCatalog(connectionGeneration?)` is the one `extension.list` path: every welcome from a
+  host at `INSTALLED_EXTENSIONS_PROTOCOL_VERSION` (v131) or newer, every `extensions.changed` push, and each
+  mount of the Extensions page (any host from v82, as before) call it; the latest request wins and only a
+  response for the current connection generation installs the store's `extensionCatalog` (a failure
+  installs `failed`). An older host is never asked at welcome, so its traffic is unchanged. `openSpeechSocket()`
+  opens the dictation side socket (`/speech?protocol=`) on the same endpoint for [[submodule-web-speech]].
+  It carries binary audio and never a request. `server.welcome`'s `speech` seed and every `speech.changed`
+  push install the store's `speech` status whole; `supportsSpeech` (v107) gates the same way.
+  `supportsPlanReview` is exported
   because a sibling panel (`PlanPane`) gates the plan-review UI on it — an older host serves no
   `todo.startReview`/`reviewAll`, so the client must not offer them; `supportsPlanSummaryGeneration` (v69) is
   exported because `chat/useChatTodos` gates the auto-summary `todo.generateSummary` request on it — an older
@@ -199,7 +271,7 @@ The browser never scrubs or holds a vendor client: the host is the only sanitize
   resource shape needs no gate: a host older than `RESOURCE_META_PROTOCOL_VERSION` answers `fs.readFile`
   and `git.diffFile` without `meta`, which the panes read as "text" — exactly the surface that host's own
   client showed — and `/blob` is only ever addressed for a side the host itself reported as byte-only.
-- **Allowed deps:** `contracts` (method maps, `WS_CHANNELS`, `Project` for welcome + `project.updated`, `SessionEventPayload`
+- **Allowed deps:** `contracts` (method maps, `WS_CHANNELS`, `WS_MAX_FRAME_BYTES`, `Project` for welcome + `project.updated`, `SessionEventPayload`
   for `pi.event`, `ExtUiRequest` for `pi.extensionUi`, `Workspace` for `workspace.created`/`updated`,
   `WorkspaceRemoved` for `workspace.removed`, `SessionCreatedPayload` for `session.created`,
   `SessionDeletedPayload` for `session.deleted`,
@@ -218,6 +290,24 @@ The browser never scrubs or holds a vendor client: the host is the only sanitize
 
 ## Get right
 
+- **Bound admission without blocking control replies.** A transport sends at most 256 ordinary
+  unresolved requests and 32 control requests at once, below the host's 512 live replay entries. Stop,
+  terminal input/resize/close, provider login replies/cancellation, clone and speech-install
+  cancellation, and tool/dialog replies use the separate control window. They may pass queued reads
+  the transport lists explicitly — project, session and workspace snapshots, transcripts, git reads,
+  and worktree file and directory reads, the methods a refresh burst consists of. Any other unsent method forms a FIFO barrier for later work until it is
+  sent or expires; unknown methods are barriers too. In particular, cancellation must not overtake
+  clone initiation, and Stop must not overtake a follow-up or steering request that could restart work.
+  A full control window also preserves that ordering for later ordinary requests.
+  A reply or deadline releases the local slot, and its
+  receipt is sent before replacement work. The original caller deadline includes queue time: an
+  unsent request that expires is removed without execution or a receipt. Admission checks the original
+  monotonic deadline even when its timer callback is delayed. Reconnect first removes expired unsent
+  work, reconciles the remaining unresolved set, replays admitted frames under their original IDs,
+  then admits queued work within the same windows. Receipts and reconciliation themselves never need
+  an admission slot.
+  The host's retention, deduplication, and 2048 tracked-entry ceiling remain authoritative: repeatedly
+  abandoned handlers can still reach that ceiling, and admission is not a cancellation mechanism.
 - **`DEFAULT_TIMEOUT_MS` is the ceiling a host-side budget has to fit under, and nothing enforces it.**
   The server bounds network `git` at 55s precisely so its own error — naming the ref, carrying git's
   stderr — wins the race against the causeless `request "…" timed out` this side raises at 60s (issue #209;

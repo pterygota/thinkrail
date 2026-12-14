@@ -1,19 +1,24 @@
 import type {
 	Ack,
 	AppConfig,
+	ChatContinuation,
 	ExtUiRequest,
 	HostUpdateNotice,
+	KeybindingOverrides,
 	LoginPush,
 	McpStatusPayload,
 	Project,
+	PullRequestFilter,
 	ReviewChangedPayload,
 	ServerWelcome,
 	SessionCreatedPayload,
 	SessionDeletedPayload,
 	SessionEventPayload,
 	SessionStateRecord,
+	SpeechStatus,
 	TurnChangeSet,
 	Workspace,
+	WorkspaceArtifactsChangedPayload,
 	WorkspaceCreation,
 	WorkspaceCreationRemoved,
 	WorkspaceFsChangedPayload,
@@ -23,16 +28,23 @@ import type {
 } from "@thinkrail/contracts";
 import {
 	CHANGE_MUTATIONS_PROTOCOL_VERSION,
+	EXTENSION_CATALOG_PROTOCOL_VERSION,
+	EXTENSION_QUERY_PROTOCOL_VERSION,
 	EXTENSION_SETTINGS_PROTOCOL_VERSION,
 	FEEDBACK_SURVEY_PROTOCOL_VERSION,
 	FONTS_PROTOCOL_VERSION,
 	HOST_UPDATE_RUN_PROTOCOL_VERSION,
+	INSTALLED_EXTENSIONS_PROTOCOL_VERSION,
+	KEYBINDINGS_PROTOCOL_VERSION,
 	LOCALES_PROTOCOL_VERSION,
 	PI_PACKAGES_PROTOCOL_VERSION,
 	PLAN_REVIEW_SUBAGENT_PROTOCOL_VERSION,
 	PLAN_SUMMARY_GENERATION_PROTOCOL_VERSION,
+	PULL_REQUEST_REVIEW_PROTOCOL_VERSION,
 	REVIEW_RICH_ANCHORS_PROTOCOL_VERSION,
 	SESSION_STATE_PROTOCOL_VERSION,
+	SPEECH_PROTOCOL_VERSION,
+	TEXT_SEARCH_PROTOCOL_VERSION,
 	TOOL_RESPONSE_PROTOCOL_VERSION,
 	TURN_CHANGES_PROTOCOL_VERSION,
 	USER_THEMES_PROTOCOL_VERSION,
@@ -40,7 +52,7 @@ import {
 	WS_CHANNELS,
 } from "@thinkrail/contracts";
 import { currentLocale } from "@thinkrail/locales/react";
-import { isConnectedGeneration, useAppStore } from "../store";
+import { isChatsContainer, isConnectedGeneration, useAppStore } from "../store";
 import { githubStarToast } from "./githubStar";
 import { createPiEventBatcher, shouldFlushPiEventsBefore } from "./piEventBatcher";
 import { WsTransport } from "./transport";
@@ -59,12 +71,42 @@ export function supportsExtensionSettings(protocolVersion: number | null): boole
 	return protocolVersion !== null && protocolVersion >= EXTENSION_SETTINGS_PROTOCOL_VERSION;
 }
 
+export function supportsPullRequestReview(protocolVersion: number | null): boolean {
+	return protocolVersion !== null && protocolVersion >= PULL_REQUEST_REVIEW_PROTOCOL_VERSION;
+}
+
+export function rememberPullRequestFilter(projectId: string, filter: PullRequestFilter): void {
+	if (!supportsPullRequestReview(useAppStore.getState().protocolVersion)) return;
+	getTransport()
+		.request("settings.update", { config: { pullRequestFilters: { [projectId]: filter } } })
+		.catch(() => {});
+}
+
+export function supportsKeybindings(protocolVersion: number | null): boolean {
+	return protocolVersion !== null && protocolVersion >= KEYBINDINGS_PROTOCOL_VERSION;
+}
+
+export function updateKeybindings(keybindings: KeybindingOverrides): Promise<boolean> {
+	if (!supportsKeybindings(useAppStore.getState().protocolVersion)) return Promise.resolve(false);
+	return getTransport()
+		.request("settings.update", { config: { keybindings } })
+		.then(() => true);
+}
+
+export function supportsExtensionQuery(protocolVersion: number | null): boolean {
+	return protocolVersion !== null && protocolVersion >= EXTENSION_QUERY_PROTOCOL_VERSION;
+}
+
 export function supportsPiPackages(protocolVersion: number | null): boolean {
 	return protocolVersion !== null && protocolVersion >= PI_PACKAGES_PROTOCOL_VERSION;
 }
 
 export function supportsFonts(protocolVersion: number | null): boolean {
 	return protocolVersion !== null && protocolVersion >= FONTS_PROTOCOL_VERSION;
+}
+
+export function supportsSpeech(protocolVersion: number | null): boolean {
+	return protocolVersion !== null && protocolVersion >= SPEECH_PROTOCOL_VERSION;
 }
 
 export function supportsToolResponses(protocolVersion: number | null): boolean {
@@ -93,6 +135,10 @@ export function supportsRichAnchors(protocolVersion: number | null): boolean {
 
 export function supportsTurnChanges(protocolVersion: number | null): boolean {
 	return protocolVersion !== null && protocolVersion >= TURN_CHANGES_PROTOCOL_VERSION;
+}
+
+export function supportsTextSearch(protocolVersion: number | null): boolean {
+	return protocolVersion !== null && protocolVersion >= TEXT_SEARCH_PROTOCOL_VERSION;
 }
 
 export function runHostUpdate(): Promise<Ack> {
@@ -234,6 +280,31 @@ function refreshUserFonts(connectionGeneration: number): void {
 	);
 }
 
+let extensionCatalogRequest = 0;
+
+export function refreshExtensionCatalog(
+	connectionGeneration: number = useAppStore.getState().connectionGeneration,
+): Promise<void> {
+	const store = useAppStore.getState();
+	if (
+		store.protocolVersion === null ||
+		store.protocolVersion < EXTENSION_CATALOG_PROTOCOL_VERSION
+	) {
+		return Promise.resolve();
+	}
+	const request = ++extensionCatalogRequest;
+	const current = () => {
+		const state = useAppStore.getState();
+		return request === extensionCatalogRequest && isConnectedGeneration(state, connectionGeneration)
+			? state
+			: null;
+	};
+	return getTransport()
+		.request("extension.list", {})
+		.then((entries) => current()?.installExtensionCatalog(entries))
+		.catch(() => current()?.installExtensionCatalog("failed"));
+}
+
 function refreshLoadedWorkspaceLists(connectionGeneration: number): void {
 	const snapshot = useAppStore.getState();
 	const openProjectIds = new Set(snapshot.projects.map((project) => project.id));
@@ -257,8 +328,13 @@ export function applyWorkspaceListRefresh(
 	workspaces: readonly Workspace[],
 ): void {
 	const store = useAppStore.getState();
-	if (!store.projects.some((project) => project.id === projectId)) return;
-	for (const workspace of workspaces) store.updateWorkspace(workspace);
+	const project = store.projects.find((candidate) => candidate.id === projectId);
+	if (!project) return;
+	const held = new Set(store.workspaces[projectId]?.map((workspace) => workspace.id));
+	for (const workspace of workspaces) {
+		if (held.has(workspace.id)) store.updateWorkspace(workspace);
+		else if (isChatsContainer(project)) store.addWorkspace(workspace);
+	}
 	const listed = new Set(workspaces.map((workspace) => workspace.id));
 	for (const workspaceId of heldAtRequest) {
 		if (listed.has(workspaceId)) continue;
@@ -341,12 +417,15 @@ export function initTransport(): WsTransport {
 					: undefined,
 				welcome.hostUpdate,
 				typeof welcome.appVersion === "string" ? welcome.appVersion : undefined,
+				welcome.speech,
 			);
 		const connectionGeneration = useAppStore.getState().connectionGeneration;
 		refreshLoadedWorkspaceLists(connectionGeneration);
 		refreshLocalLocales(connectionGeneration);
 		refreshUserThemes(connectionGeneration);
 		refreshUserFonts(connectionGeneration);
+		if (welcome.protocolVersion >= INSTALLED_EXTENSIONS_PROTOCOL_VERSION)
+			void refreshExtensionCatalog(connectionGeneration);
 		if (welcome.protocolVersion >= WORKSPACE_CREATION_PROTOCOL_VERSION)
 			refreshWorkspaceCreations(connectionGeneration);
 		else useAppStore.getState().setWorkspaceCreations([]);
@@ -412,7 +491,8 @@ export function initTransport(): WsTransport {
 	transport.subscribe(WS_CHANNELS.providerLogin, (data) => {
 		const push = data as LoginPush;
 		const state = useAppStore.getState();
-		if (push.target && state.removedWorkspaceIds[push.target.workspaceId]) {
+		const workspaceId = push.target?.workspaceId;
+		if (workspaceId !== undefined && state.removedWorkspaceIds[workspaceId]) {
 			void getTransport()
 				.request("provider.loginCancel", { loginId: push.loginId })
 				.catch(() => {});
@@ -446,8 +526,16 @@ export function initTransport(): WsTransport {
 		useAppStore.getState().bumpPackagesVersion();
 	});
 
+	transport.subscribe(WS_CHANNELS.extensionsChanged, () => {
+		void refreshExtensionCatalog();
+	});
+
 	transport.subscribe(WS_CHANNELS.fontsChanged, () => {
 		refreshUserFonts(useAppStore.getState().connectionGeneration);
+	});
+
+	transport.subscribe(WS_CHANNELS.speechChanged, (data) => {
+		useAppStore.getState().installSpeechStatus(data as SpeechStatus);
 	});
 
 	transport.subscribe(WS_CHANNELS.feedbackInterview, () => {
@@ -484,6 +572,9 @@ export function initTransport(): WsTransport {
 		useAppStore.getState().updateWorkspace(data as Workspace);
 	});
 
+	transport.subscribe(WS_CHANNELS.chatContinuation, (data) => {
+		useAppStore.getState().applyChatContinuation(data as ChatContinuation);
+	});
 	transport.subscribe(WS_CHANNELS.workspaceRemoved, (data) => {
 		const { projectId, id } = data as WorkspaceRemoved;
 		retireWorkspace(projectId, id);
@@ -496,6 +587,12 @@ export function initTransport(): WsTransport {
 
 	transport.subscribe(WS_CHANNELS.workspaceFsChanged, (data) => {
 		useAppStore.getState().noteFsChanged(data as WorkspaceFsChangedPayload);
+	});
+
+	transport.subscribe(WS_CHANNELS.workspaceArtifactsChanged, (data) => {
+		useAppStore
+			.getState()
+			.noteArtifactsChanged((data as WorkspaceArtifactsChangedPayload).workspaceId);
 	});
 
 	transport.subscribe(WS_CHANNELS.turnChanged, (data) => {

@@ -26,11 +26,7 @@ export function BackgroundCommandResult({
 }) {
 	const t = useT();
 	const actions = useChatActions();
-	const [expanded, fold, toggleRef] = useFold(`${id}:result`, false);
-	const toggle: typeof fold = (event) => {
-		if (!expanded) actions?.markResultSeen?.({ kind: "command", id: details.id });
-		fold(event);
-	};
+	const [expanded, toggle, toggleRef] = useFold(`${id}:result`, false);
 	return (
 		<div
 			data-testid="background-command-completion"
@@ -60,7 +56,7 @@ export function BackgroundCommandResult({
 								: t("chat.backgroundCommand.outputAtCompletion")}
 						</div>
 						{details.output.text ? (
-							<pre className="whitespace-pre-wrap break-words px-8 py-4 tr-code-text text-text-default">
+							<pre className="whitespace-pre-wrap break-words px-8 py-4 tr-code-terminal text-text-default">
 								{details.output.text}
 							</pre>
 						) : (
@@ -86,12 +82,7 @@ export function SubagentResult({
 }) {
 	const t = useT();
 	const actions = useChatActions();
-	const [expanded, fold, toggleRef] = useFold(`${id}:result`, false);
-	const toggle: typeof fold = (event) => {
-		if (!expanded)
-			actions?.markResultSeen?.({ kind: "subagent", childSessionId: details.childSessionId });
-		fold(event);
-	};
+	const [expanded, toggle, toggleRef] = useFold(`${id}:result`, false);
 	const report = completionReport(text);
 	return (
 		<div

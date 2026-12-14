@@ -48,7 +48,7 @@ surfaces it governs.
 
 | Group | Ids |
 |---|---|
-| `fontFamilies` | `interface` (Geist Variable, all proportional UI + reading text) · `code` (JetBrains Mono Variable, code only; both `userSelectable`, `code` with `ligatures: none`) · `brand` → **Orbitron Variable** (self-hosted `@fontsource-variable/orbitron`, a distinct display face for the brand role — `wordmark` + `hero`; it was formerly a `$ref` to `interface`). Orbitron is **latin-only** and `brand.hero` renders a project's own name, so the stack falls back to the *interface* face before any system font — a non-Latin name lands on Geist (cyrillic/latin-ext/vietnamese, already bundled) rather than on whatever the OS supplies |
+| `fontFamilies` | `interface` (Geist Variable, all proportional UI + reading text) · `code` (JetBrains Mono Variable, code only, followed by the system fallback chain described under [Fonts](#fonts); both `userSelectable`, `code` with `ligatures: none`) · `brand` → **Orbitron Variable** (self-hosted `@fontsource-variable/orbitron`, a distinct display face for the brand role — `wordmark` + `hero`; it was formerly a `$ref` to `interface`). Orbitron is **latin-only** and `brand.hero` renders a project's own name, so the stack falls back to the *interface* face before any system font — a non-Latin name lands on Geist (cyrillic/latin-ext/vietnamese, already bundled) rather than on whatever the OS supplies |
 | `fontWeights` | `light` 370 · `regular` 400 · `medium` 500 · `semibold` 600 · `brand` 400 · `button` 470 — the bases the weight offset shifts (`fontWeightOffset.exclude`: `brand`) |
 | `fontSizes` | `s10` `s11` `s12` `s13` `s14` `s16` `s18` `s20` `s24` `s44` (px); `codeSize` names the code size (`s13`) |
 | `lineHeights` | `compact` 1.25 · `metadata` 1.25 (12px→15px) · `ui` 1.3 (14px→18.2px) · `code` 1.4 · `relaxed` 1.4 (13px→18.2px) · `default` 1.3 (14px→18.2px) · `reading` 1.45 (14px→20.3px) |
@@ -89,11 +89,11 @@ artwork) · **heading** (`xl`, `lg`, `md`, `sm` — the shared document heading 
 (`dialog`, `card`→dialog, `section`, `compact`, `entity`→body.reading)
 · **ui** (`default`, `metadata`, `eyebrow`, `labelPill`→eyebrow, `caption` — the 10px/compact uppercase
 badge and tile-initial style (row status badges, the topbar project initial), where `eyebrow`'s 18px line would
-not fit, `action`→title.compact, `button` — the shared button label, `ui.default` one weight step heavier, `emphasis`→title.compact) · **body** (`reading`) · **code** (`text` — the base 13px inline code style, `block` — fenced code at the user's code size, `editor` — code at the dense editor size, `document`, `otp`, `textSmall` — an 11px code style for
+not fit, `action`→title.compact, `button` — the shared button label, `ui.default` one weight step heavier, `emphasis`→title.compact) · **body** (`reading`) · **code** (`text` — the base 13px inline code style, `block` — fenced code at the user's code size, `editor` — code at the dense editor size, `terminal` — the terminal and terminal-like chat output (bash results, background command logs) at the terminal size, `document`, `otp`, `textSmall` — an 11px code style for
 inline code in table cells). `proseSystems` holds one entry per markdown surface, almost entirely aliases
 into the above. Dead aliases are not retained: prose points directly to the semantic style it uses.
 
-**23 canonical definitions + 30 aliases = 53 styles.**
+**24 canonical definitions + 30 aliases = 54 styles.**
 
 One prose rule is deliberately *not* a semantic style: `<strong>` / `<b>` gets **weight only**
 (`--tr-font-weight-medium`), emitted by the generator into each prose system. A complete style there
@@ -131,7 +131,7 @@ The generator derives one class per semantic style, mechanically:
 | `ui.default` · `ui.metadata` | `.tr-text-ui` · `.tr-text-metadata` |
 | `ui.eyebrow` · `ui.labelPill` · `ui.caption` · `ui.action` · `ui.button` · `ui.emphasis` | `.tr-text-eyebrow` · `.tr-text-label-pill` · `.tr-text-caption` · `.tr-text-action` · `.tr-text-button` · `.tr-text-emphasis` |
 | `body.reading` | `.tr-text-reading` |
-| `code.text` · `code.block` · `code.editor` · `code.document` · `code.otp` · `code.textSmall` | `.tr-code-text` · `.tr-code-block` · `.tr-code-editor` · `.tr-code-document` · `.tr-code-otp` · `.tr-code-text-small` |
+| `code.text` · `code.block` · `code.editor` · `code.terminal` · `code.document` · `code.otp` · `code.textSmall` | `.tr-code-text` · `.tr-code-block` · `.tr-code-editor` · `.tr-code-terminal` · `.tr-code-document` · `.tr-code-otp` · `.tr-code-text-small` |
 | `proseSystems.<id>.*` | `.tr-prose-<id>` + one element selector each |
 
 Primitive tokens are also emitted as custom properties — `--tr-font-family-code`,
@@ -230,6 +230,24 @@ that is not a dependency and a font dependency no family claims. The one other c
 in `apps/website` (a standalone leaf that cannot import ours); `apps/website/src/fonts.test.ts` fails
 when it drifts from this file.
 
+### The code stack's system fallbacks
+
+Bundled faces are deliberately narrow: JetBrains Mono carries latin/latin-ext/greek/cyrillic/vietnamese
+subsets and nothing else. The `code` stack therefore names system families after it, in order —
+Nerd Font / Powerline faces, monospace CJK (Sarasa, Noto Sans Mono CJK, Source Han Mono), Latin
+monospace faces, then proportional CJK, symbol and colour-emoji faces. Coverage matters most for the
+**terminal**, where the shell draws `eza --icons`, `lazygit` or a `starship` prompt. A user-selected
+stack still ends in this default (`--tr-font-family-code-default`), so the chain also covers every
+surface the user has not overridden.
+
+Two rules keep that chain honest. Nerd Font families must be **named**: browsers do not consult system
+fonts for private-use codepoints (`U+E000–F8FF`, `U+1FB00+`), so an installed Nerd Font is invisible
+unless the stack lists it. And nothing here is **bundled** — these entries cost zero bytes, but a host
+without those faces still renders boxes, so the chain is a reach, not a guarantee; never trim it to
+"clean up". Proportional CJK sits after the monospace entries on purpose: it only needs to satisfy
+ideographs, while a Latin cell must keep resolving to a real monospace face. Guarded by
+`typography.test.ts` ("keeps the code stack's system fallbacks for icons, CJK and emoji").
+
 `tokens.css` holds **no typography at all** — not a value and not an alias. It used to carry `--font`,
 `--font-mono`, `--font-accent`, `--font-mono-size` and `--line-height` as aliases onto the generated
 tokens; every one of them is gone, because a second name for a value is the thing that drifts. The
@@ -248,7 +266,8 @@ typography value; the font picker's preview rows are the one [permitted exceptio
 |---|---|---|
 | `--tr-font-family-interface` | `var(--tr-font-family-interface-default)` (`userSelectable`) | every interface style, the `<body>` base, preflight |
 | `--tr-font-family-code` | `var(--tr-font-family-code-default)` (`userSelectable`) | every code style, Monaco, xterm, Pierre, mermaid, preflight |
-| `--tr-font-size-code` | `var(--tr-font-size-s13)` (`codeSize`) | fenced code in both prose systems (`code.block`, `code.document`), the terminal |
+| `--tr-font-size-code` | `var(--tr-font-size-s13)` (`codeSize`) | fenced code in both prose systems (`code.block`, `code.document`), and through `--tr-font-size-terminal` the terminal |
+| `--tr-font-size-terminal` | `var(--tr-font-size-code)` (follows `codeSize`) | `code.terminal`: xterm, chat bash output and background command logs; written only for the user's own terminal size |
 | `--tr-font-weight-offset` | `0` | every weight primitive but `fontWeightOffset.exclude` (`brand`): `calc(<base> + offset)` |
 | `--tr-font-ligatures-code` | `none` (`fontFamilies.code.ligatures`) | `font-variant-ligatures` of every style on the code family; Pierre via `.pierre-code-surface` |
 | `--tr-code-row-height` | `14px` (`codeRow`, pre-rounded) | Pierre's rows and virtualizer; the runtime rewrites it, rounded in JS, with the code size |
@@ -258,11 +277,14 @@ Pierre, `code.editor`) — the 2px is `codeSize.fontSize` minus `codeRow.fontSiz
 outside the primitives — and the `-default` stacks, which a user stack ends in and the runtime reads the
 bundled face from. Derived tokens resolve where they are declared, so an override must land on `:root`;
 the family tokens are read by each style directly, which is what lets the font picker scope one on a row.
-A style names the code sizes as `"fontSize": "code"` / `"codeDense"`; validation reserves those ids, `offset`
+A style names the code sizes as `"fontSize": "code"` / `"codeDense"` / `"terminal"`; validation reserves those ids, `offset`
 and `<family>Default`, and keeps the dense size below the code size. A JS reader gets the dense token
 unresolved (`calc(13px - 2px)`), so it resolves it through an element's computed `font-size`.
 
 - **Code size split.** Blocks and the terminal take the code size; Monaco and Pierre stay 2px smaller;
+  the terminal can also take a size of its own (`terminalFontSize`), and `code.terminal` equals
+  `code.block` but for that size, so at the defaults chat terminal output stays the 13px it was as
+  `code.text`;
   inline code — `code.text` (13px) in prose and UI, `code.textSmall` (11px) — keeps its fixed size, so it
   stays in proportion with the text around it.
 - **Ligatures default off** for every code surface (chat and document code blocks used to draw
@@ -270,8 +292,9 @@ unresolved (`calc(13px - 2px)`), so it resolves it through an element's computed
 - **Brand is fixed.** The `brand` family is not selectable and spells its interface fallback faces
   literally, and its weight is excluded from the offset, so no user setting reaches the wordmark or hero.
 - **Host defaults mirror the JSON.** `DEFAULT_CONFIG`'s `codeFontSize`, `codeLigatures` and
-  `fontWeightOffset`, and the contracts' `CODE_FONT_SIZE.editorDelta`, equal these defaults (the runtime
-  writes nothing at a default); `typography.test.ts` pins them.
+  `fontWeightOffset`, and the contracts' `CODE_FONT_SIZE.editorDelta`, equal these defaults, and its
+  `terminalFontSize` is `null`, the generated follow-the-code-size default (the runtime writes nothing at a
+  default); `typography.test.ts` pins them.
 
 ## Mono policy
 
@@ -310,7 +333,7 @@ The allowlist is deliberately tiny, and each entry is enforced by name in
 |---|---|
 | `resource-renderers/support/monacoSetup.ts` | Monaco takes `fontFamily` / `fontSize` / `fontWeight` / `fontLigatures` / `lineHeight` as JS options — it resolves the generated `.tr-code-editor` style through `@thinkrail/ui/fonts`' `resolveFont` (the dense size is an unresolved `calc()` token) and reads `--tr-line-height-default`, so it cannot drift from Pierre's dense rows |
 | `resource-renderers/renderers/code/pierreVirtualizer.ts` | Pierre's virtualizer takes its row height as a JS metric — it reads the generated `--tr-code-row-height`, the same value `.pierre-code-surface` gives `--diffs-line-height` |
-| `panels/TerminalInstance.tsx` | xterm, same reason — it resolves the generated `.tr-code-block` style (family, code size, weight) through `resolveFont`, follows it through `watchFont` (latest change wins; a new face set re-measures even when the family string is unchanged), and owns row height through its own `lineHeight` option rather than a CSS line-height |
+| `panels/TerminalInstance.tsx` | xterm, same reason — it resolves the generated `.tr-code-terminal` style (family, terminal size, weight) through `resolveFont`, follows it through `watchFont` (latest change wins; a new face set re-measures even when the family string is unchanged), and owns row height through its own `lineHeight` option rather than a CSS line-height |
 | `thinkrail-extensions/visualize/web/mermaid.ts` | mermaid's theme config takes a family string (`--tr-font-family-code`) |
 | `panels/FontPicker.tsx` | its `FamilyName` draws a family in that face by scoping `--tr-font-family-interface` on its own element — the picker rows, the trigger label, the fallback chips and the Custom fonts family list — the one token write outside `fonts/`, and never on `:root` |
 | `index.css`, `styles/tokens.css`, `styles/global.css` | the mapping layers themselves; `.pierre-code-surface` passes the code family, the dense size, the code row height and the code ligatures (`font-variant-ligatures`, which Pierre's Shadow DOM inherits; its `--diffs-font-features` stays unset) into Pierre's Shadow DOM, and `.xterm .xterm-rows` pins `font-variant-ligatures: none`, because xterm's DOM renderer joins same-styled cells into one text run and the terminal never draws ligatures |

@@ -1,4 +1,4 @@
-import { beforeEach, expect, test } from "bun:test";
+import { beforeEach, expect, spyOn, test } from "bun:test";
 import {
 	type AppConfig,
 	DEFAULT_CONFIG,
@@ -28,24 +28,33 @@ import {
 import {
 	captureCenterNavigation,
 	chatTabId,
+	type EditorTab,
+	type ExtensionTab,
+	editorSessionId,
 	type FileTab,
 	isCenterNavigationCurrent,
 	isFileComparison,
 	layoutOpenOptionsForNavigation,
+	planSummarySessionIds,
 	type SessionRuntime,
 	shouldAdvanceAcceptedNavigation,
 	toast,
 	useAppStore,
 } from "./appStore";
+import type { PromptImage } from "./promptImageState";
 import {
 	selectActiveFilePath,
 	selectChatAttended,
 	selectCompactionTurnIds,
+	selectComposerFocusRequested,
+	selectComposerFocusRequestStale,
 	selectCurrentRouteChatTarget,
 	selectDiffScope,
 	selectFilesTreeView,
+	selectQuestionMayClaimFocus,
 	selectReadyCompletionAck,
 	selectSkillsStale,
+	selectUnnamedChatFirstPrompts,
 	selectWorkspaceNavTick,
 	selectWorkspaceSessionIds,
 	selectWorkspaceTick,
@@ -177,12 +186,14 @@ beforeEach(() => {
 		workspaces: {},
 		removedWorkspaceIds: {},
 		expandedProjectIds: {},
+		collapsedPanelSections: {},
 		selectedProjectId: null,
 		activeWorkspaceId: null,
 		workspaceSelectionHistory: [],
 		activeLogin: null,
 		settingsOpen: false,
 		settingsSection: "providers",
+		settingsTarget: null,
 		surveyInvitationOpen: false,
 		surveyWindowOpen: false,
 		inAppSurvey: null,
@@ -190,8 +201,8 @@ beforeEach(() => {
 		fileLineWidth: DEFAULT_CONFIG.fileLineWidth,
 		chatLineWidthBounded: DEFAULT_CONFIG.chatLineWidthBounded,
 		fileLineWidthBounded: DEFAULT_CONFIG.fileLineWidthBounded,
+		voiceInputEnabled: DEFAULT_CONFIG.voiceInputEnabled,
 		chatMessageOrder: "oldest-first",
-		streamingResponseMovement: { settle: 75, trigger: 100 },
 		toasts: [],
 	});
 });
@@ -278,6 +289,85 @@ test("pi events route to the right session runtime; chats stay independent", () 
 	expect(rt("a").turns.some((t) => t.kind === "system" && t.text === undefined)).toBe(true);
 	expect(rt("b").isStreaming).toBe(true);
 	expect(rt("b").turns).toHaveLength(0);
+});
+
+test("a run remembers when it started across retries and forgets it once it settles", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	const now = spyOn(Date, "now").mockReturnValue(10_000);
+	try {
+		expect(rt("a").runStartedAt).toBeNull();
+		store.handlePiEvent(agentStart, "a");
+		expect(rt("a").runStartedAt).toBe(10_000);
+		now.mockReturnValue(15_000);
+		store.handlePiEvent(
+			{ type: "agent_end", willRetry: true, messages: [] } as unknown as PiEvent,
+			"a",
+		);
+		store.handlePiEvent(agentStart, "a");
+		expect(rt("a").runStartedAt).toBe(10_000);
+		const from = rt("a").idleTurnCount ?? 0;
+		store.handlePiEvent(agentSettled(), "a");
+		expect(rt("a").runStartedAt).toBeNull();
+		const settledRun = rt("a").settledRun;
+		expect(settledRun).toMatchObject({ from, startedAt: 10_000, settledAt: 15_000 });
+		expect(settledRun?.turns[settledRun.end]).toMatchObject({ kind: "system", endedAt: 15_000 });
+		expect(settledRun?.turns.at(-1)).toBe(rt("a").turns.at(-1));
+		now.mockReturnValue(20_000);
+		store.handlePiEvent(agentStart, "a");
+		expect(rt("a").runStartedAt).toBe(20_000);
+	} finally {
+		now.mockRestore();
+	}
+});
+
+test("the idle turn count marks where the next run's turns begin, for live, hydrated and reconciled chats", () => {
+	const store = useAppStore.getState();
+	const summary: SessionSummary = {
+		sessionId: "idle",
+		workspaceId: "ws1",
+		title: "Chat",
+		model: null,
+		thinkingLevel: "medium",
+		isStreaming: false,
+		messageCount: 2,
+		updatedAt: 0,
+		live: true,
+	};
+	const hydrated = (count: number): HydratedRuntime => ({
+		...emptyHydration(),
+		turns: Array.from({ length: count }, (_, index) => ({
+			kind: "user" as const,
+			id: `u${index}`,
+			message: { role: "user" as const, content: "hi", timestamp: index },
+		})),
+	});
+	store.hydrateSession(summary, hydrated(2));
+	expect(rt("idle").idleTurnCount).toBe(2);
+	store.handlePiEvent(agentStart, "idle");
+	store.handlePiEvent(agentSettled(), "idle");
+	expect(rt("idle").idleTurnCount).toBe(rt("idle").turns.length);
+	store.handlePiEvent(agentStart, "idle");
+	expect(
+		store.reconcileSession(
+			{ ...summary, isStreaming: true },
+			hydrated(3),
+			rt("idle").eventRevision,
+			useAppStore.getState().connectionGeneration,
+		),
+	).toBe(true);
+	expect(rt("idle").idleTurnCount).toBeNull();
+	expect(
+		store.reconcileSession(
+			summary,
+			hydrated(4),
+			rt("idle").eventRevision,
+			useAppStore.getState().connectionGeneration,
+		),
+	).toBe(true);
+	expect(rt("idle").idleTurnCount).toBe(4);
+	store.hydrateSession({ ...summary, sessionId: "busy", isStreaming: true }, hydrated(1));
+	expect(rt("busy").idleTurnCount).toBeNull();
 });
 
 test("an ordered Pi-event batch commits once while preserving every session revision", () => {
@@ -386,6 +476,28 @@ test("stats refresh ticks survive batching at finalized Pi state boundaries", ()
 	}
 });
 
+test("a settled model switch invalidates the chat's stats like a usage boundary, and an unknown chat is untouched", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	const before = rt("a").statsRefreshTick;
+	store.invalidateSessionStats("a");
+	expect(rt("a").statsRefreshTick).toBe(before + 1);
+	const sessions = useAppStore.getState().sessions;
+	store.invalidateSessionStats("missing");
+	expect(useAppStore.getState().sessions).toBe(sessions);
+});
+
+test("a settled resource reload invalidates the chat's stats together with marking its skills synced", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	const before = rt("a").statsRefreshTick;
+	store.markSkillsSynced("a", 0);
+	expect(rt("a").statsRefreshTick).toBe(before + 1);
+	const sessions = useAppStore.getState().sessions;
+	store.markSkillsSynced("missing", 0);
+	expect(useAppStore.getState().sessions).toBe(sessions);
+});
+
 test("a host-fired USER message folds into the transcript; the composer's optimistic twin doesn't duplicate", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "a", null, "medium");
@@ -400,6 +512,19 @@ test("a host-fired USER message folds into the transcript; the composer's optimi
 
 	store.handlePiEvent(userStart("[thinkrail:todo-nudge] plan changed"), "a");
 	expect(rt("a").turns.filter((t) => t.kind === "user")).toHaveLength(2);
+});
+
+test("sending a message works where crypto.randomUUID is unavailable (plain-http origin)", () => {
+	const original = crypto.randomUUID;
+	Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+	try {
+		const store = useAppStore.getState();
+		store.openChatSession("ws1", "insecure", null, "medium");
+		store.appendUserMessage("insecure", "hello");
+		expect(rt("insecure").turns.filter((t) => t.kind === "user")).toHaveLength(1);
+	} finally {
+		Object.defineProperty(crypto, "randomUUID", { value: original, configurable: true });
+	}
 });
 
 test("a matching user echo adopts the host clock while retaining optimistic identity and attachment labels", () => {
@@ -807,6 +932,36 @@ test("a todo-review-fix custom message_end appends a reviewFix turn", () => {
 	expect(reviewIgnored.eventRevision).toBe(reviewBefore.eventRevision + 1);
 });
 
+test("a continuation request and a handoff message_end append their cards", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	const custom = (customType: string, details: unknown) =>
+		({
+			type: "message_end",
+			message: { role: "custom", customType, content: "x", display: true, details, timestamp: 5 },
+		}) as unknown as PiEvent;
+	store.handlePiEvent(
+		custom("continue-in-workspace-request", {
+			operationId: "op1",
+			projectId: "p1",
+			projectName: "repo",
+		}),
+		"a",
+	);
+	store.handlePiEvent(
+		custom("chat-handoff", {
+			operationId: "op1",
+			sourceWorkspaceId: "chat-1",
+			sourceSessionId: "s-chat",
+			summary: "The brief.",
+		}),
+		"a",
+	);
+	const [request, handoff] = rt("a").turns.slice(-2);
+	expect(request?.kind === "continuationRequest" && request.details.projectName).toBe("repo");
+	expect(handoff?.kind === "handoff" && handoff.details.summary).toBe("The brief.");
+});
+
 test("the tool lifecycle folds into toolResults (the status + raw the renderers read)", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "a", null, "medium");
@@ -965,7 +1120,7 @@ test("auto-retry with no assistant message yet (error before message_start) drop
 	expect(rt("a").turns.some((t) => t.kind === "retry")).toBe(true);
 });
 
-test("a turn that ends in a provider error surfaces the error (not a false ✓ Done)", () => {
+test("a turn that ends in a provider error surfaces the error (not a false Done)", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "a", null, "medium");
 
@@ -1025,7 +1180,7 @@ test("a run's closer lands before a mid-run result that woke nobody, as hydratio
 	}
 });
 
-test("a terminal length stop is a visible failure, never a false ✓ Done", () => {
+test("a terminal length stop is a visible failure, never a false Done", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "a", null, "medium");
 
@@ -1324,6 +1479,21 @@ test("a message_update with no prior message_start still builds the turn (mid-st
 	expect(rt("a").turns.filter((t) => t.kind === "assistant")).toHaveLength(1);
 });
 
+test("a mid-stream client given only the newest partial before message_end keeps the finished answer", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "held", null, "medium");
+	const final = { role: "assistant", content: [{ type: "text", text: "whole reply" }] };
+
+	store.handlePiEvent({ type: "message_end", message: final } as unknown as PiEvent, "held");
+	expect(rt("held").turns.filter((t) => t.kind === "assistant")).toHaveLength(0);
+
+	store.handlePiEvent(assistantText("whole re"), "held");
+	store.handlePiEvent({ type: "message_end", message: final } as unknown as PiEvent, "held");
+	const assistants = rt("held").turns.filter((t) => t.kind === "assistant");
+	expect(assistants).toHaveLength(1);
+	expect(assistants[0]).toMatchObject({ streaming: false, message: final });
+});
+
 test("a durable session title event renames an open chat without moving attention", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "named", null, "medium");
@@ -1498,6 +1668,93 @@ test("closeChatRuntime drops only its own runtime", () => {
 	store.closeChatRuntime("a");
 	expect(useAppStore.getState().sessions.a).toBeUndefined();
 	expect(rt("b").isStreaming).toBe(true);
+});
+
+test("extension editor text waits for the addressed composer and a replacement can clear it", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	store.openChatSession("ws1", "b", null, "medium");
+	store.setChatDraft("a", "Old draft");
+	store.setChatDraft("b", "Other chat");
+	store.applyExtUi({
+		id: "edit-a",
+		sessionId: "a",
+		kind: "setEditorText",
+		text: "New 中文\ndraft",
+	});
+	expect(rt("a").composerEdit).toEqual({ id: "edit-a", kind: "replace", text: "New 中文\ndraft" });
+	expect(rt("a").draft).toBe("Old draft");
+	expect(rt("b").composerEdit).toBeNull();
+	store.applyExtUi({ id: "clear-a", sessionId: "a", kind: "setEditorText", text: "" });
+	expect(rt("a").composerEdit).toEqual({ id: "clear-a", kind: "replace", text: "" });
+	store.consumeComposerEdit("a", "edit-a");
+	expect(rt("a").composerEdit?.id).toBe("clear-a");
+	store.consumeComposerEdit("a", "clear-a");
+	expect(rt("a").composerEdit).toBeNull();
+});
+
+test("pending extension pastes fold into the edit a composer applies once", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	store.applyExtUi({ id: "p1", sessionId: "a", kind: "pasteToEditor", text: "one" });
+	store.applyExtUi({ id: "p2", sessionId: "a", kind: "pasteToEditor", text: " two" });
+	expect(rt("a").composerEdit).toEqual({ id: "p2", kind: "paste", text: "one two" });
+	store.applyExtUi({ id: "r", sessionId: "a", kind: "setEditorText", text: "Base" });
+	store.applyExtUi({ id: "p3", sessionId: "a", kind: "pasteToEditor", text: " tail" });
+	expect(rt("a").composerEdit).toEqual({ id: "p3", kind: "replace", text: "Base tail" });
+});
+
+test("extension editor text received before a chat opens is applied in order", () => {
+	const store = useAppStore.getState();
+	store.applyExtUi({ id: "edit-first", sessionId: "later", kind: "setEditorText", text: "First" });
+	store.applyExtUi({ id: "paste-last", sessionId: "later", kind: "pasteToEditor", text: " last" });
+	store.openChatSession("ws1", "other", null, "medium");
+	expect(rt("other").composerEdit).toBeNull();
+	store.openChatSession("ws1", "later", null, "medium");
+	expect(rt("later").composerEdit).toEqual({
+		id: "paste-last",
+		kind: "replace",
+		text: "First last",
+	});
+	expect(useAppStore.getState().extUiOrphans).toEqual([]);
+});
+
+test("image drafts stay with their own runtime and unknown-session updates are ignored", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	store.openChatSession("ws1", "b", null, "medium");
+	const image: PromptImage = {
+		id: "picked",
+		name: "picked.png",
+		content: { type: "image", mimeType: "image/png", data: "eA==" },
+	};
+	store.updateChatPromptImages("a", (current) => ({ ...current, images: [image], pending: 1 }));
+	store.setChatDraft("a", "keep this image");
+	expect(rt("a").promptImages.images).toEqual([image]);
+	expect(rt("a").promptImages.pending).toBe(1);
+	expect(rt("b").promptImages.images).toEqual([]);
+	expect(rt("b").promptImages.pending).toBe(0);
+	store.updateChatPromptImages("missing", () => {
+		throw new Error("a missing runtime must not run an image update");
+	});
+	expect(useAppStore.getState().sessions.missing).toBeUndefined();
+});
+
+test("closing a chat drops its image draft and reopening gets a new decode generation", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "a", null, "medium");
+	store.updateChatPromptImages("a", (current) => ({ ...current, pending: 1 }));
+	const generation = rt("a").promptImages.generation;
+	store.closeChatRuntime("a");
+	store.updateChatPromptImages("a", () => {
+		throw new Error("a late decode must not resurrect its closed runtime");
+	});
+	expect(useAppStore.getState().sessions.a).toBeUndefined();
+	store.openChatSession("ws1", "a", null, "medium");
+	expect(rt("a").promptImages.generation).not.toBe(generation);
+	expect(rt("a").promptImages.images).toEqual([]);
+	expect(rt("a").promptImages.pending).toBe(0);
+	expect(rt("a").promptImages.errors).toEqual([]);
 });
 
 test("applyExtUi routes a dialog to its session; the reply clears only that one", () => {
@@ -1883,6 +2140,25 @@ test("setTitle refreshes shared chat metadata without requesting activation", ()
 	});
 });
 
+test("setTitle without a string title falls back to the untitled name", () => {
+	const store = useAppStore.getState();
+	const cacheId = chatTabId("ws1", "a");
+	store.openChatSession("ws1", "a", null, "medium");
+
+	for (const title of [undefined, null, 42]) {
+		store.applyExtUi({
+			id: `named-${title}`,
+			sessionId: "a",
+			kind: "setTitle",
+			title: "Migration plan",
+		});
+		store.applyExtUi({ id: `title-${title}`, sessionId: "a", kind: "setTitle", title } as never);
+		const tab = useAppStore.getState().tabsByWorkspace.ws1?.find((t) => t.id === cacheId);
+		expect(tab?.name).toBe("");
+		expect(() => selectUnnamedChatFirstPrompts(useAppStore.getState(), "ws1")).not.toThrow();
+	}
+});
+
 test("setTitle cannot restore a cache whose structural close is already accepted", () => {
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "a", null, "medium");
@@ -2212,6 +2488,8 @@ test("reconcileSession replaces stale host state while preserving browser-local 
 	const store = useAppStore.getState();
 	store.openChatSession("ws1", "sync", null, "medium");
 	store.setChatDraft("sync", "keep my draft");
+	store.updateChatPromptImages("sync", (current) => ({ ...current, pending: 1 }));
+	store.setChatReadingAnchor("sync", { rowId: "row-1", offset: -24 });
 	store.appendUserMessage("sync", "old summarized prompt");
 	store.handlePiEvent(agentStart, "sync");
 	store.handlePiEvent({ type: "compaction_start", reason: "overflow" }, "sync");
@@ -2274,11 +2552,28 @@ test("reconcileSession replaces stale host state while preserving browser-local 
 		resuming: true,
 	});
 	expect(after.draft).toBe("keep my draft");
+	expect(after.promptImages).toBe(before.promptImages);
+	expect(after.readingAnchor).toEqual({ rowId: "row-1", offset: -24 });
 	expect(after.queue).toEqual({ steering: [], followUp: ["continue afterward"] });
 	expect(after.thinkingLevel).toBe("high");
 	expect(after.syncedConnectionGeneration).toBe(7);
 	expect(after.eventRevision).toBe(before.eventRevision + 1);
 	expect(after.statsRefreshTick).toBe(before.statsRefreshTick);
+});
+
+test("setChatReadingAnchor stores a detached reading position and skips an identical write", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("ws1", "reading", null, "medium");
+	expect(rt("reading").readingAnchor).toBeNull();
+
+	store.setChatReadingAnchor("reading", { rowId: "row-3", offset: -40 });
+	const saved = rt("reading");
+	expect(saved.readingAnchor).toEqual({ rowId: "row-3", offset: -40 });
+	store.setChatReadingAnchor("reading", { rowId: "row-3", offset: -40 });
+	expect(rt("reading")).toBe(saved);
+
+	store.setChatReadingAnchor("reading", null);
+	expect(rt("reading").readingAnchor).toBeNull();
 });
 
 test("reconcileSession rejects a transcript read crossed by even a UI-ignored Pi event", () => {
@@ -2577,6 +2872,32 @@ test("projects-rail expansion: gestures reveal, restore stays neutral, the chevr
 	expect(useAppStore.getState().expandedProjectIds).toEqual({});
 });
 
+test("panel-section collapse: the header toggles, reveal is idempotent, hydration seeds the mirror", () => {
+	const store = useAppStore.getState();
+
+	store.togglePanelSection("chats");
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({ chats: true });
+	store.togglePanelSection("projects");
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({ chats: true, projects: true });
+	store.togglePanelSection("chats");
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({ projects: true });
+
+	const before = useAppStore.getState().collapsedPanelSections;
+	store.expandPanelSection("chats");
+	expect(useAppStore.getState().collapsedPanelSections).toBe(before);
+	store.expandPanelSection("projects");
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({});
+
+	store.hydrateCollapsedPanelSections(["chats"]);
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({ chats: true });
+
+	store.togglePanelSection("projects");
+	store.selectProject("p1");
+	expect(useAppStore.getState().collapsedPanelSections.projects).toBe(true);
+	store.selectProject("p1", { reveal: true });
+	expect(useAppStore.getState().collapsedPanelSections).toEqual({ chats: true });
+});
+
 test("hydrateExpandedProjects seeds the persisted mirror; the welcome snapshot prunes to the open rail", () => {
 	const p1 = project();
 	useAppStore.getState().hydrateExpandedProjects(["p1", "stale-closed-project"]);
@@ -2666,6 +2987,19 @@ test("applyProjectUpdated reopens and reorders the same project without duplicat
 	expect(state.recentProjects.map((candidate) => candidate.id)).toEqual(["p2", "p1"]);
 	expect(state.projects.filter((candidate) => candidate.id === "p2")).toHaveLength(1);
 	expect(state.recentProjects[0]?.closed).toBeUndefined();
+});
+
+test("open projects follow the host's rank while Recents stay newest opened first", () => {
+	const p1 = project();
+	const p2 = project({ id: "p2", path: "/projects/two", slug: "project-two", lastOpened: 200 });
+	useAppStore.getState().installProjectSnapshot([p1, p2], [p1, p2]);
+	expect(useAppStore.getState().projects.map((candidate) => candidate.id)).toEqual(["p2", "p1"]);
+
+	useAppStore.getState().applyProjectUpdated({ ...p1, rank: 201 });
+
+	const state = useAppStore.getState();
+	expect(state.projects.map((candidate) => candidate.id)).toEqual(["p1", "p2"]);
+	expect(state.recentProjects.map((candidate) => candidate.id)).toEqual(["p2", "p1"]);
 });
 
 test("applyProjectUpdated closes the last project to the no-project state", () => {
@@ -2978,6 +3312,57 @@ test("installWelcomeSnapshot reconciles stale project navigation", () => {
 	expect(useAppStore.getState().selectedProjectId).toBe("p1");
 });
 
+test("no route enters a chat whose deletion did not finish, while the one already open stays open", () => {
+	const repo = pushedWorkspace();
+	const pending = pushedWorkspace({
+		id: "c1",
+		projectId: "chats",
+		kind: "chat",
+		deletionPending: true,
+	});
+	useAppStore.setState({
+		projects: [
+			{ id: "p1", name: "p1", path: "/p1", slug: "p1", lastOpened: 0 },
+			{ id: "chats", name: "Chats", path: "/chats", slug: "chats", lastOpened: 0, kind: "chats" },
+		],
+		workspaces: { p1: [repo], chats: [pending] },
+		selectedProjectId: "p1",
+		activeWorkspaceId: "w1",
+		chatLocationRequest: null,
+		historyOpenRequest: null,
+	});
+	const store = useAppStore.getState();
+	store.activateWorkspace(pending);
+	store.activateWorkspaceFromRoute(pending, "s1");
+	store.requestChatLocation({
+		workspaceId: "c1",
+		projectId: "chats",
+		sessionId: "s1",
+		messageIndex: 0,
+		anchorText: "keep this",
+	});
+	store.requestHistoryOpen({ workspaceId: "c1", sessionId: "s1", tabId: "s1" });
+	expect(useAppStore.getState()).toMatchObject({
+		activeWorkspaceId: "w1",
+		routeChatTarget: null,
+		chatLocationRequest: null,
+		historyOpenRequest: null,
+	});
+
+	useAppStore.setState({ selectedProjectId: "chats", activeWorkspaceId: "c1" });
+	useAppStore.getState().activateWorkspaceFromRoute(pending, "s1");
+	expect(useAppStore.getState().routeChatTarget?.workspaceId).toBe("c1");
+
+	useAppStore.setState({
+		selectedProjectId: "p1",
+		activeWorkspaceId: "w1",
+		workspaceSelectionHistory: ["w1", "c1", "w2"],
+		workspaces: { p1: [repo, pushedWorkspace({ id: "w2" })], chats: [pending] },
+	});
+	useAppStore.getState().applyWorkspaceRemoved("p1", "w1");
+	expect(useAppStore.getState().activeWorkspaceId).toBe("w2");
+});
+
 test("activateWorkspaceFromRoute atomically stamps exact-chat intent", () => {
 	const workspace = pushedWorkspace();
 	useAppStore.setState({ workspaces: { p1: [workspace] }, navTickByWorkspace: { w1: 3 } });
@@ -3003,6 +3388,130 @@ test("activateWorkspaceFromRoute atomically stamps exact-chat intent", () => {
 	const before = useAppStore.getState();
 	useAppStore.getState().clearRouteChatTarget();
 	expect(useAppStore.getState()).toBe(before);
+});
+
+test("a composer focus request targets the attended chat until navigation overtakes it", () => {
+	const workspace = pushedWorkspace();
+	useAppStore.setState({
+		workspaces: { p1: [workspace] },
+		layoutDocumentsByWorkspace: { w1: selectedChatLayout("s1") },
+		layoutAttentionByWorkspace: {
+			w1: {
+				selectedByGroup: { center: "chat:s1" },
+				lastFocusedCenterGroupId: "center",
+				lastFocusedSideGroupId: {},
+				navigationClockByGroup: { center: 0 },
+			},
+		},
+	});
+	const requested = (sessionId = "s1") =>
+		selectComposerFocusRequested(useAppStore.getState(), "w1", sessionId);
+	const store = useAppStore.getState();
+
+	store.activateWorkspaceFromRoute(workspace);
+	expect(requested()).toBe(false);
+	store.requestComposerFocus("w1");
+	expect(requested()).toBe(true);
+	store.clearComposerFocusRequest();
+	expect(requested()).toBe(false);
+
+	store.requestComposerFocus("w1", "s2");
+	expect(requested()).toBe(false);
+	store.requestComposerFocus("w1", "s1");
+	expect(requested()).toBe(true);
+
+	store.noteNavigation("w1");
+	expect(requested()).toBe(false);
+
+	store.requestComposerFocus("w1");
+	store.selectProject("p1");
+	expect(requested()).toBe(false);
+});
+
+test("a composer focus request goes stale once the destination settles on anything but its chat", () => {
+	const workspace = pushedWorkspace();
+	const document = selectedChatLayout("s1");
+	if (document.center.kind !== "group") throw new Error("expected one center group");
+	document.center.tabs.push({ kind: "file", id: "file:a.ts", name: "a.ts", path: "a.ts" });
+	const attention = (selected: string) => ({
+		selectedByGroup: { center: selected },
+		lastFocusedCenterGroupId: "center",
+		lastFocusedSideGroupId: {},
+		navigationClockByGroup: { center: 0 },
+	});
+	const stale = () => selectComposerFocusRequestStale(useAppStore.getState(), "w1");
+	useAppStore.setState({ workspaces: { p1: [workspace] } });
+	const store = useAppStore.getState();
+
+	store.activateWorkspaceFromRoute(workspace);
+	store.requestComposerFocus("w1");
+	expect(stale()).toBe(false);
+
+	useAppStore.setState({
+		layoutDocumentsByWorkspace: { w1: document },
+		layoutAttentionByWorkspace: { w1: attention("chat:s1") },
+	});
+	expect(stale()).toBe(false);
+
+	useAppStore.setState({ layoutAttentionByWorkspace: { w1: attention("file:a.ts") } });
+	expect(stale()).toBe(true);
+
+	store.activateWorkspaceFromRoute(workspace, "s2");
+	store.requestComposerFocus("w1", "s2");
+	expect(stale()).toBe(false);
+	store.clearRouteChatTarget();
+	expect(stale()).toBe(true);
+
+	store.requestComposerFocus("w1");
+	store.noteNavigation("w1");
+	expect(stale()).toBe(true);
+	expect(selectComposerFocusRequestStale(useAppStore.getState(), "w2")).toBe(false);
+});
+
+test("a served composer focus request wins over the question waiting then, never a later one", () => {
+	const mayClaim = (toolCallId: string) =>
+		selectQuestionMayClaimFocus(useAppStore.getState(), "s1", toolCallId);
+	const store = useAppStore.getState();
+	store.openChatSession("w1", "s1", null, "medium");
+	expect(mayClaim("ask-1")).toBe(true);
+
+	store.requestComposerFocus("w1", "s1");
+	store.serveComposerFocusRequest("s1", "ask-1");
+	expect(useAppStore.getState().composerFocusRequest).toBeNull();
+	expect(mayClaim("ask-1")).toBe(false);
+	expect(mayClaim("ask-2")).toBe(true);
+	expect(selectQuestionMayClaimFocus(useAppStore.getState(), "s2", "ask-1")).toBe(true);
+
+	store.serveComposerFocusRequest("s1", "ask-2");
+	expect(mayClaim("ask-1")).toBe(true);
+	expect(mayClaim("ask-2")).toBe(false);
+
+	store.serveComposerFocusRequest("s1", null);
+	expect(mayClaim("ask-2")).toBe(true);
+});
+
+test("the question a composer focus request won over outlives a remount's transcript reconcile", () => {
+	const store = useAppStore.getState();
+	store.openChatSession("w1", "s1", null, "medium");
+	store.serveComposerFocusRequest("s1", "ask-1");
+	const applied = store.reconcileSession(
+		{
+			sessionId: "s1",
+			workspaceId: "w1",
+			title: "Chat",
+			model: null,
+			thinkingLevel: "medium",
+			isStreaming: false,
+			messageCount: 0,
+			updatedAt: 1,
+			live: true,
+		},
+		{ turns: [], toolResults: {}, toolResponses: {}, turnIdByMessageIndex: [] },
+		rt("s1").eventRevision,
+		0,
+	);
+	expect(applied).toBe(true);
+	expect(selectQuestionMayClaimFocus(useAppStore.getState(), "s1", "ask-1")).toBe(false);
 });
 
 test("closeChatToHistory keeps a route target for the closed session", () => {
@@ -3069,6 +3578,43 @@ test("updateWorkspace applies the pushed snapshot by id, keeping the computed di
 	expect(ws?.name).toBe("add-login-flow");
 	expect(ws?.renamed).toBe(true);
 	expect(ws?.diffStats).toEqual({ added: 3, removed: 1 });
+});
+
+test("a list asked without stats keeps each row's known diffStats; any other list replaces them", () => {
+	const { diffStats: _none, ...listed } = { ...pushedWorkspace(), diffStats: undefined };
+	const counted = { ...pushedWorkspace({ name: "old name" }), diffStats: { added: 3, removed: 1 } };
+	useAppStore.setState({ workspaces: { p1: [counted] } });
+	useAppStore.getState().setWorkspaces("p1", [listed], { withoutStats: true });
+	expect(useAppStore.getState().workspaces.p1?.[0]?.name).toBe("add-login-flow");
+	expect(useAppStore.getState().workspaces.p1?.[0]?.diffStats).toEqual({ added: 3, removed: 1 });
+
+	useAppStore.getState().setWorkspaces("p1", [listed]);
+	expect(useAppStore.getState().workspaces.p1?.[0]?.diffStats).toBeUndefined();
+});
+
+test("a stats reply sets or clears diffStats for the rows it returns and touches nothing else", () => {
+	const { diffStats: _none, ...omitted } = { ...pushedWorkspace(), diffStats: undefined };
+	const other = { ...pushedWorkspace({ id: "w-other" }), diffStats: { added: 9, removed: 9 } };
+	useAppStore.setState({
+		workspaces: { p1: [{ ...pushedWorkspace(), diffStats: { added: 3, removed: 1 } }, other] },
+	});
+	useAppStore
+		.getState()
+		.mergeWorkspaceDiffStats("p1", [
+			{ ...pushedWorkspace({ name: "stale name" }), diffStats: { added: 5, removed: 2 } },
+		]);
+	expect(useAppStore.getState().workspaces.p1?.[0]?.name).toBe("add-login-flow");
+	expect(useAppStore.getState().workspaces.p1?.[0]?.diffStats).toEqual({ added: 5, removed: 2 });
+
+	useAppStore.getState().mergeWorkspaceDiffStats("p1", [omitted]);
+	expect(useAppStore.getState().workspaces.p1?.[0]?.diffStats).toBeUndefined();
+	expect(useAppStore.getState().workspaces.p1?.[1]?.diffStats).toEqual({ added: 9, removed: 9 });
+
+	useAppStore.setState({ workspaces: {} });
+	useAppStore
+		.getState()
+		.mergeWorkspaceDiffStats("p1", [{ ...omitted, diffStats: { added: 1, removed: 0 } }]);
+	expect(useAppStore.getState().workspaces.p1).toBeUndefined();
 });
 
 test("updateWorkspace is a no-op for a project whose list was never fetched", () => {
@@ -3202,6 +3748,7 @@ test("applyWorkspaceRemoved drops the row, clears its tabs, and returns the acti
 		},
 		changesRequest: { workspaceId: "w1", path: "a", navTick: 0, navigation: null },
 		specRequest: { workspaceId: "w1", path: "SPEC.md", navigation: null },
+		filesRevealRequest: { workspaceId: "w1", path: "src" },
 		chatLocationRequest: {
 			workspaceId: "w1",
 			projectId: "p1",
@@ -3214,6 +3761,7 @@ test("applyWorkspaceRemoved drops the row, clears its tabs, and returns the acti
 			workspaceId: "w1",
 			commentId: "comment",
 			surface: { kind: "diff", scope: { kind: "branch" } },
+			moveFocus: true,
 		},
 		closedChatsByWorkspace: {
 			w1: [{ sessionId: "removed-chat", title: "Removed", closedAt: 1 }],
@@ -3246,6 +3794,7 @@ test("applyWorkspaceRemoved drops the row, clears its tabs, and returns the acti
 	expect(s.toasts[0]?.message).toContain("add-login-flow");
 	expect(s.changesRequest).toBeNull();
 	expect(s.specRequest).toBeNull();
+	expect(s.filesRevealRequest).toBeNull();
 	expect(s.chatLocationRequest).toBeNull();
 	expect(s.historyOpenRequest).toBeNull();
 	expect(s.reviewFocusRequest).toBeNull();
@@ -3334,6 +3883,7 @@ test("applyWorkspaceRemoved drops the removed workspace's cached spec graph", ()
 test("files tree state keeps per-workspace folders and scroll, and drops a removed workspace", () => {
 	useAppStore.setState({
 		filesTreeByWorkspace: {},
+		fileClipboard: { workspaceId: "w1", path: "src/a.ts" },
 		removedWorkspaceIds: nullProto<Record<string, true>>(),
 		workspaces: { p1: [pushedWorkspace()] },
 	});
@@ -3359,6 +3909,7 @@ test("files tree state keeps per-workspace folders and scroll, and drops a remov
 
 	useAppStore.getState().applyWorkspaceRemoved("p1", "w1");
 	expect(useAppStore.getState().filesTreeByWorkspace.w1).toBeUndefined();
+	expect(useAppStore.getState().fileClipboard).toBeNull();
 	useAppStore.getState().setFilesTreeExpanded("w1", ["src"], true);
 	expect(useAppStore.getState().filesTreeByWorkspace.w1).toBeUndefined();
 });
@@ -3375,6 +3926,53 @@ test("revealInFiles expands every ancestor folder and records the revealed file"
 	expect(view.seenActivePath).toBe("src/auth/login.ts");
 	useAppStore.getState().revealInFiles("w1", "src/auth/login.ts");
 	expect(selectFilesTreeView(useAppStore.getState(), "w1")).toBe(view);
+});
+
+test("revealFolderInFiles shows the folder in All files without touching the active-file reveal", () => {
+	useAppStore.setState({
+		filesTreeByWorkspace: {},
+		filesMode: "changed",
+		filesRevealRequest: null,
+		layoutIntents: [],
+		removedWorkspaceIds: nullProto<Record<string, true>>(),
+	});
+	useAppStore.getState().revealFolderInFiles("w1", "src/auth");
+	const state = useAppStore.getState();
+	expect(state.filesMode).toBe("all");
+	expect(selectFilesTreeView(state, "w1").expanded).toEqual(["src", "src/auth"]);
+	expect(selectFilesTreeView(state, "w1").seenActivePath).toBeNull();
+	expect(state.filesRevealRequest).toEqual({ workspaceId: "w1", path: "src/auth" });
+	expect(state.layoutIntents).toEqual([
+		expect.objectContaining({ kind: "reveal-tool", workspaceId: "w1", tool: "files" }),
+	]);
+	useAppStore.getState().clearFilesRevealRequest();
+	expect(useAppStore.getState().filesRevealRequest).toBeNull();
+
+	useAppStore.setState({
+		removedWorkspaceIds: { ...nullProto<Record<string, true>>(), gone: true },
+	});
+	useAppStore.getState().revealFolderInFiles("gone", "src");
+	expect(useAppStore.getState().filesRevealRequest).toBeNull();
+});
+
+test("a pending folder reveal is dropped once another workspace becomes active", () => {
+	const other = pushedWorkspace({ id: "w2", name: "w2" });
+	useAppStore.setState({
+		workspaces: { p1: [pushedWorkspace(), other] },
+		activeWorkspaceId: "w1",
+		filesRevealRequest: null,
+		removedWorkspaceIds: nullProto<Record<string, true>>(),
+	});
+	useAppStore.getState().revealFolderInFiles("w1", "src");
+	useAppStore.getState().activateWorkspace(pushedWorkspace());
+	expect(useAppStore.getState().filesRevealRequest).toMatchObject({ workspaceId: "w1" });
+	useAppStore.getState().activateWorkspace(other);
+	expect(useAppStore.getState().activeWorkspaceId).toBe("w2");
+	expect(useAppStore.getState().filesRevealRequest).toBeNull();
+
+	useAppStore.getState().revealFolderInFiles("w2", "src");
+	useAppStore.getState().selectMain();
+	expect(useAppStore.getState().filesRevealRequest).toBeNull();
 });
 
 test("selectActiveFilePath follows the active file tab and ignores other tabs", () => {
@@ -3437,6 +4035,14 @@ test("requestChangesView / requestSpecView pair independent path requests with r
 	useAppStore.getState().requestSpecView("w1", ".thinkrail/context/TASK-x.md");
 	expect(useAppStore.getState().specRequest).not.toBe(first);
 	expect(useAppStore.getState().specRequest).toEqual(first);
+
+	useAppStore.getState().requestSpecView("w1", "SPEC.md", 42);
+	expect(useAppStore.getState().specRequest).toEqual({
+		workspaceId: "w1",
+		path: "SPEC.md",
+		line: 42,
+		navigation: null,
+	});
 });
 
 test("requestToolView reveals a tool without fabricating a path request", () => {
@@ -3767,7 +4373,7 @@ test("clearLoginInput drops the live input; success is terminal; clearLogin dism
 	expect(useAppStore.getState().activeLogin).toBeNull();
 });
 
-test("openSettings deep-links to a section (default providers); closeSettings hides it", () => {
+test("openSettings deep-links to a section, else reopens the remembered one (first ever: providers)", () => {
 	const s = useAppStore.getState();
 	s.openSettings();
 	expect(useAppStore.getState().settingsOpen).toBe(true);
@@ -3776,12 +4382,46 @@ test("openSettings deep-links to a section (default providers); closeSettings hi
 	s.openSettings("github");
 	expect(useAppStore.getState().settingsSection).toBe("github");
 
-	s.setSettingsSection("providers");
-	expect(useAppStore.getState().settingsSection).toBe("providers");
-
+	s.setSettingsSection("terminal");
 	s.closeSettings();
 	expect(useAppStore.getState().settingsOpen).toBe(false);
-	expect(useAppStore.getState().settingsSection).toBe("providers");
+	expect(useAppStore.getState().settingsSection).toBe("terminal");
+
+	s.openSettings();
+	expect(useAppStore.getState()).toMatchObject({
+		settingsOpen: true,
+		settingsSection: "terminal",
+		settingsTarget: null,
+	});
+});
+
+test("a setting target is set with its section and consumed once", () => {
+	const s = useAppStore.getState();
+	let updates = 0;
+	const unsubscribe = useAppStore.subscribe(() => {
+		updates += 1;
+	});
+	s.openSettings("keyboard", "double-shift");
+	expect(updates).toBe(1);
+	expect(useAppStore.getState()).toMatchObject({
+		settingsOpen: true,
+		settingsSection: "keyboard",
+		settingsTarget: "double-shift",
+	});
+
+	expect(s.consumeSettingsTarget()).toBe("double-shift");
+	expect(useAppStore.getState().settingsTarget).toBeNull();
+	expect(s.consumeSettingsTarget()).toBeNull();
+	expect(updates).toBe(2);
+
+	s.openSettings("text", "chat-line-width");
+	s.openSettings("chat");
+	expect(useAppStore.getState().settingsTarget).toBeNull();
+
+	s.openSettings("text", "chat-line-width");
+	s.closeSettings();
+	expect(useAppStore.getState().settingsTarget).toBeNull();
+	unsubscribe();
 });
 
 test("the survey invitation show action is idempotent and hide clears it", () => {
@@ -3883,6 +4523,19 @@ test("pushToast coalesces an identical live actionless toast", () => {
 	expect(useAppStore.getState().toasts).toHaveLength(3);
 });
 
+test("a toast in a slot replaces the slot's live toast under a fresh id and leaves others", () => {
+	const store = useAppStore.getState();
+	const action = { label: "Reset", onClick: () => {} };
+	const other = store.pushToast({ variant: "info", message: "fyi" });
+	const first = store.pushToast({ variant: "info", message: "Zoom 90%", action, slot: "zoom" });
+	const second = store.pushToast({ variant: "info", message: "Zoom 80%", action, slot: "zoom" });
+	expect(second).not.toBe(first);
+	expect(useAppStore.getState().toasts).toMatchObject([
+		{ id: other, message: "fyi" },
+		{ id: second, message: "Zoom 80%", slot: "zoom" },
+	]);
+});
+
 test("actionable toasts retain their inverse and never coalesce", () => {
 	const store = useAppStore.getState();
 	let calls = 0;
@@ -3973,6 +4626,43 @@ test("applyConfig folds and normalizes the server-synced theme preference", () =
 	});
 });
 
+test("applyConfig installs the host's keybinding overrides, an older host's absence as none", () => {
+	const keybindings = { "search.open": ["Mod+Alt+KeyS"], "tab.close": [] };
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, keybindings });
+	expect(useAppStore.getState().keybindingOverrides).toEqual(keybindings);
+
+	const { keybindings: _absent, ...older } = DEFAULT_CONFIG;
+	useAppStore.getState().applyConfig(older as AppConfig);
+	expect(useAppStore.getState().keybindingOverrides).toEqual({});
+
+	useAppStore.getState().applyConfig({
+		...DEFAULT_CONFIG,
+		keybindings: ["Mod+KeyK"],
+	} as unknown as AppConfig);
+	expect(useAppStore.getState().keybindingOverrides).toEqual({});
+});
+
+test("applyConfig installs the terminal's own font size, an older host's absence as following the code size", () => {
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, codeFontSize: 15, terminalFontSize: 18 });
+	expect(useAppStore.getState()).toMatchObject({ codeFontSize: 15, terminalFontSize: 18 });
+
+	useAppStore
+		.getState()
+		.applyConfig({ ...DEFAULT_CONFIG, codeFontSize: 16, terminalFontSize: null });
+	expect(useAppStore.getState()).toMatchObject({ codeFontSize: 16, terminalFontSize: null });
+
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, terminalFontSize: 18 });
+	const { terminalFontSize: _absent, ...older } = { ...DEFAULT_CONFIG, codeFontSize: 15 };
+	useAppStore.getState().applyConfig(older as AppConfig);
+	expect(useAppStore.getState()).toMatchObject({ codeFontSize: 15, terminalFontSize: null });
+
+	useAppStore.getState().applyConfig({
+		...DEFAULT_CONFIG,
+		terminalFontSize: 40,
+	} as unknown as AppConfig);
+	expect(useAppStore.getState().terminalFontSize).toBeNull();
+});
+
 test("applyConfig projects and validates the Windows terminal shell", () => {
 	useAppStore.getState().applyConfig({
 		...DEFAULT_CONFIG,
@@ -3996,6 +4686,14 @@ test("applyConfig projects the composer growth limit", () => {
 		composerGrowthLimit: "roomy",
 	});
 	expect(useAppStore.getState()).toHaveProperty("composerGrowthLimit", "roomy");
+});
+
+test("applyConfig projects the question panel height and defaults an invalid one", () => {
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, questionPanelHeight: 85 });
+	expect(useAppStore.getState().questionPanelHeight).toBe(85);
+
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, questionPanelHeight: 20 });
+	expect(useAppStore.getState().questionPanelHeight).toBe(DEFAULT_CONFIG.questionPanelHeight);
 });
 
 test("applyConfig projects synchronized chat and file line-width settings", () => {
@@ -4024,11 +4722,20 @@ test("applyConfig defaults absent or malformed line-width fields independently",
 	Reflect.set(config, "chatLineWidthBounded", "yes");
 	useAppStore.getState().applyConfig(config);
 	expect(useAppStore.getState()).toMatchObject({
-		chatLineWidth: 120,
+		chatLineWidth: 80,
 		fileLineWidth: 160,
 		chatLineWidthBounded: true,
 		fileLineWidthBounded: false,
 	});
+});
+
+test("applyConfig projects the voice input switch and reads an absent one as on", () => {
+	useAppStore.getState().applyConfig({ ...DEFAULT_CONFIG, voiceInputEnabled: false });
+	expect(useAppStore.getState().voiceInputEnabled).toBe(false);
+	const older = { ...DEFAULT_CONFIG };
+	Reflect.deleteProperty(older, "voiceInputEnabled");
+	useAppStore.getState().applyConfig(older);
+	expect(useAppStore.getState().voiceInputEnabled).toBe(true);
 });
 
 test("applyConfig projects the host-wide subagent default", () => {
@@ -4077,15 +4784,12 @@ test("applyConfig projects JetBrains quota display and cadence", () => {
 
 test("chat presentation preferences are client-local and cannot be overwritten by host config", () => {
 	useAppStore.getState().setChatMessageOrder("newest-first");
-	useAppStore.getState().setStreamingResponseMovement({ settle: 60, trigger: 90 });
 	const legacyConfig = {
 		...DEFAULT_CONFIG,
 		chatMessageOrder: "oldest-first",
-		streamingResponseMovement: { settle: 75, trigger: 100 },
 	};
 	useAppStore.getState().applyConfig(legacyConfig);
 	expect(useAppStore.getState().chatMessageOrder).toBe("newest-first");
-	expect(useAppStore.getState().streamingResponseMovement).toEqual({ settle: 60, trigger: 90 });
 });
 
 test("changes tabs: one per scope, preview-eligible, and review progress survives a re-open", () => {
@@ -4211,7 +4915,15 @@ test("consuming a changes-tab reveal lands active path, expansion and focus in o
 		workspaceId: "ws1",
 		commentId: "c1",
 		surface: { kind: "diff", scope: { kind: "branch" } },
+		moveFocus: false,
 	});
+	s().requestChangesTabReveal("ws1", tab.id, "src/a.ts", "c1");
+	s().consumeChangesTabReveal("ws1", tab.id, {
+		path: "src/a.ts",
+		commentId: "c1",
+		moveFocus: true,
+	});
+	expect(s().reviewFocusRequest?.moveFocus).toBe(true);
 
 	s().setChangesTabSectionViewState("ws1", tab.id, "src/a.ts", { scrollTop: 3 });
 	const saved = s().tabsByWorkspace;
@@ -4666,6 +5378,37 @@ test("chat, document, and plan tabs never enter the preview slot", () => {
 	expect(s.layoutIntents.at(-1)).toMatchObject({ kind: "open", intent: "keep" });
 });
 
+test("an extension panel tab is a session-less keep, one per extension, panel and params", () => {
+	useAppStore.setState({ activeWorkspaceId: "ws1" });
+	const store = useAppStore.getState();
+	store.openTab(fileTab("ws1", "a.ts"), "preview");
+	const panel = (id: string, params: Record<string, string>): ExtensionTab => ({
+		kind: "extension",
+		id,
+		workspaceId: "ws1",
+		name: "",
+		extension: "insights",
+		panel: "sessions",
+		titleKey: "common.retry",
+		params,
+	});
+
+	store.openDoc(panel("first", { a: "1", b: "2" }));
+	store.openDoc(panel("second", { b: "2", a: "1" }));
+	store.openDoc(panel("third", { a: "other" }));
+
+	const s = useAppStore.getState();
+	expect(s.tabsByWorkspace.ws1?.map((tab) => tab.id)).toEqual(["ws1:a.ts", "first", "third"]);
+	expect(s.previewTabByWorkspace.ws1).toBe("ws1:a.ts");
+	expect(s.activeTabByWorkspace.ws1).toBe("third");
+	expect(s.layoutIntents.at(-2)).toMatchObject({
+		kind: "open",
+		intent: "keep",
+		tab: { id: "first", params: { b: "2", a: "1" } },
+	});
+	expect(editorSessionId(panel("first", {}))).toBeNull();
+});
+
 test("a keep on an already-open tab releases ITS workspace's slot, never the active one's", () => {
 	const store = useAppStore.getState();
 	store.openTab(fileTab("ws1", "a.ts"), "preview");
@@ -5061,4 +5804,78 @@ test("openSearch starts a fresh palette session even when the palette is already
 	useAppStore.getState().closeSearch();
 	useAppStore.getState().closeSearch();
 	expect(useAppStore.getState()).toMatchObject({ searchOpen: false, searchSession: 2 });
+});
+
+test("revealFileTab stamps a reveal on the file tab, repeats through tick, and switches the renderer when asked", () => {
+	const s = () => useAppStore.getState();
+	useAppStore.setState({ activeWorkspaceId: "ws1" });
+	s().openTab({ ...fileTab("ws1", "src/a.ts"), rendererId: "thinkrail/markdown" }, "keep");
+	s().setTabViewState("ws1", "ws1:src/a.ts", { scrollTop: 7 });
+
+	s().revealFileTab("ws1", "src/a.ts", { line: 12, column: 3, length: 6 });
+	const first = s().tabsByWorkspace.ws1?.[0];
+	expect(first?.kind === "file" && first.reveal).toEqual({
+		line: 12,
+		column: 3,
+		length: 6,
+		tick: 1,
+	});
+	expect(first?.kind === "file" && first.rendererId).toBe("thinkrail/markdown");
+	expect(first?.kind === "file" && first.viewState).toEqual({ scrollTop: 7 });
+
+	s().revealFileTab("ws1", "src/a.ts", { line: 12 }, "thinkrail/code");
+	const second = s().tabsByWorkspace.ws1?.[0];
+	expect(second?.kind === "file" && second.reveal).toEqual({ line: 12, tick: 2 });
+	expect(second?.kind === "file" && second.rendererId).toBe("thinkrail/code");
+	expect(second).not.toHaveProperty("viewState");
+
+	s().revealFileTab("ws1", "src/missing.ts", { line: 1 });
+	expect(s().tabsByWorkspace.ws1).toHaveLength(1);
+});
+
+test("a reveal the view handled is cleared, and only for its own tick, so a remount keeps the reading position", () => {
+	const s = () => useAppStore.getState();
+	useAppStore.setState({ activeWorkspaceId: "ws1" });
+	s().openTab(fileTab("ws1", "src/a.ts"), "keep");
+	s().revealFileTab("ws1", "src/a.ts", { line: 4 });
+	s().revealFileTab("ws1", "src/a.ts", { line: 9 });
+	const before = s().tabsByWorkspace;
+	s().clearFileTabReveal("ws1", "ws1:src/a.ts", 1);
+	expect(s().tabsByWorkspace).toBe(before);
+	s().clearFileTabReveal("ws1", "ws1:src/a.ts", 2);
+	expect(s().tabsByWorkspace.ws1?.[0]).not.toHaveProperty("reveal");
+});
+
+test("agent availability hydrates from welcome and settings.changed, with old-host defaults", () => {
+	const store = useAppStore.getState();
+	store.installWelcomeSnapshot(124, [], [], {
+		...DEFAULT_CONFIG,
+		disabledSubagents: ["worker", "missing-role"],
+	});
+	expect(useAppStore.getState().disabledSubagents).toEqual(["worker", "missing-role"]);
+	store.applyConfig({ ...DEFAULT_CONFIG, disabledSubagents: ["scout"] });
+	expect(useAppStore.getState().disabledSubagents).toEqual(["scout"]);
+	const older = { ...DEFAULT_CONFIG };
+	Reflect.deleteProperty(older, "disabledSubagents");
+	store.installWelcomeSnapshot(123, [], [], older);
+	expect(useAppStore.getState().disabledSubagents).toEqual([]);
+	store.applyConfig({ ...DEFAULT_CONFIG, disabledSubagents: ["worker"] });
+	store.applyConfig(older);
+	expect(useAppStore.getState().disabledSubagents).toEqual([]);
+});
+
+test("plan-summary anchors cover chat, Plan and plan export tabs but never a resource tab", () => {
+	const tabs = [
+		{ kind: "chat", id: "c", workspaceId: "w", name: "Chat", sessionId: "chat" },
+		{
+			kind: "resource",
+			id: "r",
+			workspaceId: "w",
+			name: "",
+			sessionId: "inspected",
+			resource: "mcp",
+			resourceId: "fixture",
+		},
+	] as const satisfies readonly EditorTab[];
+	expect(planSummarySessionIds(tabs)).toEqual(["chat"]);
 });

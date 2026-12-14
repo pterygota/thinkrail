@@ -463,18 +463,23 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		activity: string | undefined,
 		startedAt: number,
 		baseline: RunBaseline,
+		last?: AssistantMessage,
 	): DelegationRunDetails {
 		const { session, record } = entry;
 		const stats = session.getSessionStats();
 		const { contextUsage } = stats;
+		const model = last
+			? `${last.provider}/${last.model}`
+			: session.model && `${session.model.provider}/${session.model.id}`;
+		const thinkingLevel = last ? last.thinkingLevel : session.thinkingLevel;
 		return {
 			childSessionId: record.sessionId,
 			...(record.info.roleName !== undefined ? { roleName: record.info.roleName } : {}),
 			...(record.info.roleSource !== undefined ? { roleSource: record.info.roleSource } : {}),
 			task,
 			status,
-			...(session.model ? { model: `${session.model.provider}/${session.model.id}` } : {}),
-			thinkingLevel: session.thinkingLevel,
+			...(model !== undefined ? { model } : {}),
+			...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
 			usage: {
 				input: stats.tokens.input - baseline.input,
 				output: stats.tokens.output - baseline.output,
@@ -509,7 +514,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		const activeRun = entry.activeRun;
 
 		const pushUpdate = (status: RunLifecycleStatus) => {
-			const details = buildDetails(entry, task, status, turns, activity, startedAt, baseline);
+			const details = buildDetails(entry, task, status, turns, activity, startedAt, baseline, last);
 			if (entry.snapshot?.task === task) entry.snapshot = { ...entry.snapshot, status, details };
 			opts.onUpdate?.(details);
 			if ("parentSessionId" in entry.record)
@@ -590,7 +595,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 			status = "completed";
 		}
 		const finalText = textOf(last);
-		const details = buildDetails(entry, task, status, turns, activity, startedAt, baseline);
+		const details = buildDetails(entry, task, status, turns, activity, startedAt, baseline, last);
 		return {
 			historyEntryId: session.sessionManager.getLeafId(),
 			...(last ? { stopReason: last.stopReason } : {}),
@@ -791,6 +796,8 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 
 	const trustOf = (context: { isProjectTrusted?: () => boolean }): boolean =>
 		context.isProjectTrusted?.() ?? true;
+	const isModelAllowed = (model: { provider: string; id: string }): boolean =>
+		bindings.isModelAllowed?.(model) ?? true;
 
 	async function assemble(
 		options: SessionOptions,
@@ -811,6 +818,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		const childFactories = [
 			...(bindings.childBaseExtensionFactories ?? []),
 			...(options.extensions === true ? factories : []),
+			...(options.extensions === true ? (bindings.childInstalledExtensionFactories ?? []) : []),
 			dropCancelledPrompt,
 		];
 		const resourceLoader = new DefaultResourceLoader({
@@ -861,6 +869,11 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		});
 		try {
 			const effectiveModel = session.model;
+			if (effectiveModel && !isModelAllowed(effectiveModel))
+				throw new DelegationError(
+					"model-unavailable",
+					`Model ${effectiveModel.provider}/${effectiveModel.id} is not available`,
+				);
 			const savedContext = manager.buildSessionContext();
 			if (
 				effectiveModel &&
@@ -934,9 +947,14 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 		const model = options.model
 			? runtime.getModel(options.model.provider, options.model.id)
 			: parent.model;
-		if (options.model && !model)
+		if (options.model && (!model || !isModelAllowed(model)))
 			throw new Error(
 				`Unknown model ${options.model.provider}/${options.model.id} — resolve against available models before createChild`,
+			);
+		if (!options.model && model && !isModelAllowed(model))
+			throw new DelegationError(
+				"model-unavailable",
+				`Model ${model.provider}/${model.id} is not available`,
 			);
 		const manager = newManager(
 			spec,
@@ -1008,7 +1026,7 @@ export function createDelegationService(bindings: DelegationBindings): Delegatio
 				`Provider ${reference.provider} requires the original runtime for runtime-only authentication`,
 			);
 		const model = context.runtime.getModel(reference.provider, reference.id);
-		if (!model)
+		if (!model || !isModelAllowed(model))
 			throw new DelegationError(
 				"model-unavailable",
 				`Unknown model ${reference.provider}/${reference.id}`,

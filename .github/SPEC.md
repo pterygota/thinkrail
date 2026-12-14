@@ -41,7 +41,9 @@ only when its change can affect artifacts (change classifier below). Real-provid
 
 The three browser suites dominate wall time, so each runs as a matrix of Playwright shards on separate
 runners ([[module-browser-e2e]] owns the slicing). Shard counts trade runner minutes for wall time and are
-tuned against observed per-job durations.
+tuned against observed per-job durations. The source suite gets three jobs to the artifact suites' four
+runners because each of its jobs runs two lanes, and because it alone is the critical path of every app PR
+that does not touch artifacts.
 
 **Required gate.** The ruleset requires one check, "CI passed": an aggregate job that succeeds only when the
 change classifier, conformance/lint/typecheck and unit tests succeeded and every other job either succeeded
@@ -79,16 +81,29 @@ no job is re-run automatically. They install Chromium without `--with-deps`: the
 carries its shared libraries, and the extra apt packages (CJK/Thai/X fonts) feed no assertion while their
 Ubuntu-mirror download was the slowest step of the job, often for minutes. A missing library fails
 Chromium's launch loudly. The one exception is the source no-agent E2E job, which also runs the
-questionnaire specs under WebKit. The image lacks WebKit's libraries, so that job installs the packages
-Playwright's `install-deps --dry-run webkit` reports missing, minus its font and X-server group
-(`fonts-*`, `xfonts-*`, `ttf-*`, `xvfb`), not `--with-deps`, which always adds that group. Those fonts
-feed no assertion, and the Azure mirror trickled one of them for minutes, past the wait deadline, in two of
-four shard runs; apt also gets a 20 s HTTP timeout with five retries for outright stalls. The browsers
+questionnaire specs under WebKit. The image lacks WebKit's libraries, so that job installs the `webkit` set of
+`.github/actions/apt-packages` (below): Playwright's Ubuntu 26.04 WebKit package list without its four
+GStreamer plugin packages (`gstreamer1.0-libav`, `-plugins-bad`, `-plugins-base`, `-plugins-good`) and without
+its font and X-server group. The plugins load only to play media, which no spec does, yet on a bare Ubuntu 26.04
+they alone add 163 of the list's 375 packages (94 of 221 MB: libavcodec, onnxruntime, tensorflow-lite, codecs,
+a soundfont). Before the
+cache, every shard fetched that set from the Azure Ubuntu mirror, which now and then trickles one file: apt
+pipelines a host's downloads over one connection and a trickle never trips its idle timeout, so the queue
+stalled until the 420 s wait failed, in 27 of 478 shard runs (6–10 November 2026). Because the list names
+Ubuntu 26.04 packages, the job pins `ubuntu-26.04`, and `install-playwright.sh wait webkit` launches headless
+WebKit once, so a missing library fails that step by name instead of every WebKit test. The browsers
 themselves are not cached: the Playwright CDN download takes seconds, no slower than an Actions-cache
-restore of the same bytes. Jobs download only Chromium's headless shell,
+restore of the same bytes. Linux jobs, here and in the website workflows,
+install dependencies without the Actions cache for the same reason: a cold `bun install --frozen-lockfile` on a hosted runner takes 3–4 s,
+while restoring the ~600 MB Bun cache took 12–16 s before an install of 1–3 s, and every PR and merge-group
+ref saved its own copy, crowding the 10 GB quota the apt cache depends on. Jobs download only Chromium's headless shell,
 the one binary headless tests launch, and start it in the background right after `bun install`; a wait
 step joins it, failing with its status, just before the browser tests, so the download overlaps the build
 instead of preceding it.
+
+The Lint & Typecheck job and the website workflows (`site.yml`, `site-preview.yml`) set up Node 22 before
+installing: the website typecheck and build run Astro 7.4 and its TypeScript content mapper under Node, which
+need >= 22.23.4, and the runner image's preinstalled Node is not guaranteed to be that recent.
 
 Jobs that typecheck or build the desktop app first download Electrobun's Hutch toolchain (Hutch, Cottontail,
 the Electrobun core and its Bun toolchain, all GitHub release assets) through
@@ -99,13 +114,14 @@ release download (`ReleaseDownloadFailed`, a timed-out Hutch index) failed whole
 Native artifact smokes run only in shard 1: repeating an identical probe per shard adds no coverage and
 multiplies exposure to runner-environment faults.
 
-Linux desktop jobs install their GTK/WebKitGTK runtime through `.github/actions/desktop-apt`, from `.deb`
-files cached under a hash of the exact package versions apt plans to install after `apt-get update`. A
+Linux desktop jobs install their GTK/WebKitGTK runtime, and the source E2E job WebKit's libraries, through
+`.github/actions/apt-packages` (sets `desktop.txt` and `webkit.txt` beside it), from `.deb` files cached under a
+hash of the exact package versions apt plans to install after `apt-get update`. A
 mirror update or a different runner image changes that plan and so the key: the previous cache is restored
 by prefix, only the changed packages download, and `apt-get autoclean` drops versions the archive no longer
 offers, so a slow Ubuntu mirror costs little between image releases and while an image rolls out. A cache
-saved on a PR or merge-group ref is private to that ref, so the `CI cache` workflow seeds it on every push
-to main, the one scope every PR and merge group can restore. The install step is bounded at ten minutes: a
+saved on a PR or merge-group ref is private to that ref, so the `CI cache` workflow seeds both sets on every
+push to main, on the runner image each consumer pins, the one scope every PR and merge group can restore. The install step is bounded at ten minutes: a
 mirror that trickles bytes never trips apt's own timeouts and would otherwise hold the job for hours. The
 jobs start Xvfb as their own step and proceed only once an X client connects to the exported `DISPLAY`; a
 server that never answers is restarted a bounded number of times, then fails the job. Beyond the suites'
@@ -115,18 +131,21 @@ get no further environment retries.
 A platform's native behavior is proven only on that platform. Windows remains a PR gate because its
 executable, environment, path, and trash behavior differs materially from POSIX hosts. Its subprocess unit
 gate also exercises native descendant-console behavior, which the Linux unit run cannot prove. Its
-desktop window-chrome unit gate binds the `user32.dll` frame symbols the frameless title bar relies on,
-round-trips the window icon through a real window, and stamps an AppUserModelID onto real shortcuts
-([[module-desktop]]). Neither gate needs the
-Electrobun devkit. Its binary smoke also checks the compiled exe's icon and file properties
+keyboard and pi-settings source guards run as a separate step, so platform-specific relative-path
+comparisons are exercised on Windows as well as Linux without broadening the Decision 22 path gate.
+Its desktop window-chrome unit gate
+round-trips the window icon through a real window and stamps an AppUserModelID onto real shortcuts
+([[module-desktop]]). These unit gates run without the Electrobun devkit. Its binary smoke also checks
+the compiled exe's icon and file properties
 ([[module-artifact-tests]]). A separate Windows desktop job builds the desktop app and runs the native
 desktop smoke, which checks the branded `bun.exe`, `launcher.exe` and uninstaller. Only a Windows build
 runs the desktop `postBuild` branding over Hutch's output ([[module-desktop]]). Before this job existed, a
 branding defect first failed in the nightly release build. Its path gate (`bun run test:windows-paths`) runs
 the suites that pin architecture Decision 22 on the one host where git prints `C:/…`, node prints `C:\…`,
 and `\` is not a file-name character: stored directories, chat lifecycle in Default and external workspaces,
-POSIX wire paths, git object names, picker roots, and `install.ps1`'s PATH check. A suite joins the gate only
-once it passes on Windows. A test whose premise NTFS cannot hold, such as a `:` in a ref name or an
+POSIX wire paths, git object names, picker roots, and `install.ps1`'s PATH check. It also runs the speech
+engine's alias for a non-ASCII model path (a real hard link and the 8.3 lookup), which only
+Windows has ([[submodule-server-speech]]). A suite joins the gate only once it passes on Windows. A test whose premise NTFS cannot hold, such as a `:` in a ref name or an
 unprivileged symlink, is skipped there and stays covered on Linux. The gate runs with a 30 s per-test budget
 instead of Bun's 5 s default: each git spawn costs ~40 ms there (the workspace suite runs about 14× slower
 than on Linux, one passing test reached 4.2 s), and a runner stall such as on-access scanning of a fresh
@@ -149,7 +168,9 @@ Its stable public outputs are:
 - `desktop-artifact-name` / `desktop-artifact-path` — first-install desktop artifact;
 - `desktop-app-archive-path` — Electrobun's expanded macOS app archive, empty on non-macOS targets;
 - `desktop-update-manifest-path` / `desktop-update-archive-path` — Electrobun's updater metadata and
-  full application archive, both non-empty on every desktop target.
+  full application archive, both non-empty on every desktop target. Hutch 0.31.0 also writes a
+  `<channel>-<platform>-checksum.json` beside them; it is deliberately not an output (see *Desktop updater
+  qualification and publication*).
 
 The recipe stamps the shared version, builds and smokes the CLI, downloads the Electrobun toolchain through
 `prepare-electrobun.sh` (above), invokes the normal Electrobun dev and channel builds, runs expanded-app and
@@ -188,14 +209,19 @@ validation on `macos-15-intel` for the same reason. Also watch Intel GPU hangs
 hosted x86_64 image, available until about August 2027; before then, choose between a self-hosted Intel
 runner and dropping the Intel builds. Re-check these issues whenever a macOS runner image changes.
 
-Linux aliases name untouched framework installers. The Windows ZIP contains its setup executable and
+Linux aliases name framework installers; updater archives keep their bytes untouched. The Windows ZIP contains its setup executable and
 adjacent payload; the private pipeline signs both and repacks the payload (see Signing). Linux's tarball
-contains the installer and README. For macOS, the private SRE flow replaces the unsigned framework DMG
+contains the installer and README, repacked by the collector as root-owned top-level members with no
+`./` entry: Hutch archives its staging root with the runner's UID/GID, and root extracting that `./`
+entry rewrites the target directory's owner, mode and mtime — `/root` owned by UID 1001 breaks SSH key
+login (#1002). Removal gate: [[electrobun-compatibility]]. For macOS, the private SRE flow replaces the unsigned framework DMG
 with a conventional DMG containing the signed expanded app, under the same published alias. The app
 archive is a private signing intermediate, never a public release asset.
 
-On Windows, the packaging invocation puts System32 first so Hutch's bare `tar` resolves to Windows
-bsdtar; Git's GNU tar interprets drive-letter paths as remote `host:path` operands. The collector resolves
+On Windows, the packaging invocation puts System32 first so a bare `tar` resolves to Windows
+bsdtar; Git's GNU tar interprets drive-letter paths as remote `host:path` operands. Hutch 0.31.0 invokes
+`%SystemRoot%\System32\tar.exe` by absolute path, so the prefix is now redundant in source; it goes after
+a Windows channel packaging run without it ([[electrobun-compatibility]]). The collector resolves
 exact framework filenames. Stable installers omit the `stable-` prefix; nightly
 uses Electrobun's `canary` prefix/suffix. Full updater archives and metadata are handed to the private
 pipeline under their raw framework names; patch generation remains disabled. Linux requires Ubuntu
@@ -261,7 +287,8 @@ The macOS CLI keeps its independent Developer ID signing path for both `thinkrai
 `thinkrail-darwin-x64`.
 
 Desktop macOS signing consumes Electrobun's expanded `.app.tar.zst`, because Hutch writes final version
-metadata after `postBuild` and compresses the inner app before `postWrap`. Hosted macOS prepares native
+metadata after `postBuild` and, in its default self-extracting layout, compresses the inner app before
+`postWrap`. Hosted macOS prepares native
 transfers; protected internal jobs sign every Mach-O file, seal the completed app ZIP, and notarize it in
 a distinct operation. Hosted macOS staples the app ticket and creates the DMG. Protected jobs separately
 sign, notarize, and staple that DMG.
@@ -286,9 +313,25 @@ remain framework-generated. Payloads are uploaded and made publicly retrievable 
 manifests. This updater handoff adds no new signing, notarization, verification, or publication gate; the
 existing platform requirements remain in force.
 
+**Checksum sidecar.** Since Electrobun 2.0.7 the build also emits
+`<channel>-<platform>-checksum.json` with the build `hash` and the SHA-256 and size of the *uncompressed*
+update tar, and a client built on 2.0.7 or later requests it whenever a check finds a newer build. Unlike
+`hash`, that is a content digest, so the raw file is wrong for any archive the pipeline rebuilds from signed
+bytes (macOS, Windows): published as-is, preparing that archive fails with a size or hash mismatch. The contract is
+therefore: publish no checksum sidecar, or publish one recomputed over the finalized tar whose `hash`
+equals the channel manifest's. A missing sidecar is supported: the client gets a `404` for the fixed name
+and for the older hash-named one, then downloads without the digest check, which is what installed clients
+did before. Any other non-2xx status for those two URLs fails the check, so the feed host must answer `404`
+for absent files. A published sidecar and its manifest are one pair under two fixed names. The client
+reads the manifest, then the sidecar, and re-reads both once when their `hash` values differ; a mismatch
+that outlasts that retry fails the check (`UpdateChecksumBuildMismatch`). So replace the two together,
+sidecar first and the manifest immediately after, and never leave a sidecar from another build beside a
+manifest: when the pair cannot be replaced together, omit the sidecar.
+
 Native update acceptance is **manual-first**. It uses finalized release bytes in disposable installations,
-records both versions and per-target results, and covers check-stops-at-available, explicit download, distinct
-transfer/preparation, deferral by closing Settings, **Install & Restart**, channel isolation, interrupted
+records both versions and per-target results, and covers check-stops-at-available, explicit download, one
+indeterminate download that ends in ready (Electrobun 2.0.8 reports neither a percentage nor a separate
+preparation phase), deferral by closing Settings, **Install & Restart**, channel isolation, interrupted
 transfer/retry, post-update version/host health, and restoration of local state. Running agents and terminal
 commands are not expected to survive host restart. Windows qualification uses a disposable VM/runner because
 installation integrates beyond HOME. Relevant checks repeat when

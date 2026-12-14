@@ -10,6 +10,7 @@ import {
 	MAX_WINDOW_CHROME_INSET,
 	readWindowChromeFlag,
 	readWindowChromeGeometry,
+	type WindowChromeRoot,
 	windowChromeGeometry,
 	windowChromePreloadSeed,
 } from "./windowChrome";
@@ -20,21 +21,17 @@ test("macOS hides the native strip, reserves its zone, and opts into dragging", 
 		trafficLightOffset: { x: 0, y: 4 },
 		geometry: { insetLeft: 64, insetRight: 0 },
 		dragRegion: true,
-		titleBarDoubleClick: true,
 		windowControls: false,
-		restoreFrameControls: false,
 	});
 });
 
-test("Windows uses frameless web controls and restores the frame style", () => {
+test("Windows uses frameless web controls", () => {
 	expect(desktopWindowChrome("win32")).toEqual({
 		titleBarStyle: "hiddenInset",
 		trafficLightOffset: null,
 		geometry: { insetLeft: 0, insetRight: 138 },
 		dragRegion: true,
-		titleBarDoubleClick: false,
 		windowControls: true,
-		restoreFrameControls: true,
 	});
 });
 
@@ -45,9 +42,7 @@ test("other platforms keep the default native chrome and do not drag", () => {
 			trafficLightOffset: null,
 			geometry: { insetLeft: 0, insetRight: 0 },
 			dragRegion: false,
-			titleBarDoubleClick: false,
 			windowControls: false,
-			restoreFrameControls: false,
 		});
 	}
 });
@@ -107,19 +102,22 @@ test("window chrome preload seeds include the web controls policy", () => {
 });
 
 test("the style writer keeps the latest geometry until the document root exists", () => {
-	let style: { setProperty(property: string, value: string): void } | null = null;
+	let root: WindowChromeRoot | null = null;
 	const writes: Array<[property: string, value: string]> = [];
-	const writer = createWindowChromeStyleWriter(() => style);
+	const writer = createWindowChromeStyleWriter(() => root);
 	writer.update({ insetLeft: 64, insetRight: 0, dragRegion: true });
 	writer.update({ insetLeft: 12, insetRight: 8, dragRegion: false });
 	expect(writes).toEqual([]);
 
-	style = { setProperty: (property, value) => writes.push([property, value]) };
+	root = {
+		style: { setProperty: (property, value) => writes.push([property, value ?? ""]) },
+		setAttribute: (name, value) => writes.push([name, value]),
+	};
 	writer.flush();
 	expect(writes).toEqual([
 		["--window-chrome-inset-left", "12px"],
 		["--window-chrome-inset-right", "8px"],
-		["--window-chrome-drag-region", "no-drag"],
+		["data-window-chrome-drag-region", "no-drag"],
 	]);
 	writer.update({ insetLeft: "invalid", insetRight: 0, dragRegion: true });
 	expect(writes).toHaveLength(3);
@@ -128,7 +126,7 @@ test("the style writer keeps the latest geometry until the document root exists"
 	expect(writes.slice(-3)).toEqual([
 		["--window-chrome-inset-left", "2px"],
 		["--window-chrome-inset-right", "3px"],
-		["--window-chrome-drag-region", "no-drag"],
+		["data-window-chrome-drag-region", "no-drag"],
 	]);
 });
 

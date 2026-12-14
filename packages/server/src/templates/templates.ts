@@ -13,23 +13,25 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import type { Template, TemplateInfo, TemplateScope } from "@thinkrail/contracts";
+import {
+	isValidTemplateName,
+	type Template,
+	type TemplateInfo,
+	type TemplateScope,
+} from "@thinkrail/contracts";
+import { CodedError } from "@thinkrail/shared/codedError";
 
 export interface TemplateDirs {
 	globalDir: string;
 	projectDir?: string;
 }
 
-export function isValidTemplateName(name: string): boolean {
-	if (name.length === 0) return false;
-	if (name.startsWith(".")) return false;
-	return !name.includes("/") && !name.includes("\\") && !name.includes("\0") && !name.includes(":");
-}
+export const PROJECT_TEMPLATE_ROOT = `${CONFIG_DIR_NAME}/prompts`;
 
 export function templateDirs(cwd?: string, agentDir: string = getAgentDir()): TemplateDirs {
 	return {
 		globalDir: join(agentDir, "prompts"),
-		...(cwd ? { projectDir: join(cwd, CONFIG_DIR_NAME, "prompts") } : {}),
+		...(cwd ? { projectDir: join(cwd, PROJECT_TEMPLATE_ROOT) } : {}),
 	};
 }
 
@@ -170,6 +172,7 @@ export function saveTemplate(
 	scope: TemplateScope,
 	name: string,
 	content: string,
+	options: { create?: boolean } = {},
 ): Template {
 	if (!isValidTemplateName(name)) throw new Error(`invalid template name: ${JSON.stringify(name)}`);
 	const size = Buffer.byteLength(content, "utf-8");
@@ -189,8 +192,18 @@ export function saveTemplate(
 	if (existing && !existing.isFile()) {
 		throw new Error(`refusing to write through a non-regular file: ${name}.md`);
 	}
+	if (existing && options.create) {
+		throw new CodedError("TEMPLATE_EXISTS", `a template named "${name}" already exists`);
+	}
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(filePath, content, "utf-8");
+	try {
+		writeFileSync(filePath, content, { encoding: "utf-8", flag: options.create ? "wx" : "w" });
+	} catch (error) {
+		if (options.create && (error as NodeJS.ErrnoException).code === "EEXIST") {
+			throw new CodedError("TEMPLATE_EXISTS", `a template named "${name}" already exists`);
+		}
+		throw error;
+	}
 	const template = readTemplateFile(dir, scope, name);
 	if (!template) throw new Error(`failed to save template: ${name}`);
 	return template;

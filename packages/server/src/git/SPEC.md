@@ -17,6 +17,12 @@ ref off the workspace-create critical path.
 
 ## Boundary
 
+Untracked-file listings for `gitStatus` and `gitUncommittedPaths`, and the untracked half of
+`snapshotWorktree`'s turn snapshots, exclude `.DS_Store` at every path depth in addition to Git's
+standard ignore rules. Finder metadata must not flood changed-file
+views or TODO work windows when a repository has no matching ignore rule. Tracked edits and staged
+additions remain visible; the host never rewrites the user's repository or global ignore configuration.
+
 - **Owns:** `git(cwd, args)` (spawn git *sync*, capture trimmed stdout/stderr + ok; `opts.raw` keeps
   decoded stdout untrimmed) and its module-internal `gitBytes(cwd, args, opts?)` twin (sync,
   byte-preserving, retained for `reviews`' synchronous snapshot pass). **Every sync call has a deadline**
@@ -27,10 +33,11 @@ ref off the workspace-create critical path.
   `timed out after <n>s — …` wording as the async runners; the rest of git's process group is
   then killed, so hooks, filters and credential helpers do not outlive it. `worktree remove` and whole-tree
   reads (`gitUncommittedPaths`' tracked diff and untracked listing) pass **`SLOW_GIT_TIMEOUT_MS`** (5 minutes)
-  instead, so a large but healthy repository still finishes. Index writers (the initial `add -A` + `commit` of
-  `initProject`, `gitCommitPaths`' add and commit) pass **`INDEX_WRITE_TIMEOUT_MS`**: the same 5 minutes, but
-  `null` (no deadline) on Windows, where the timeout kill is `TerminateProcess` and git cannot remove
-  `index.lock`. `renameWorkspace`'s `branch -m` also passes `null`: a kill between deleting the old ref and
+  instead, so a large but healthy repository still finishes. Index writers (`gitCommitPaths`' add and commit,
+  and through `gitAsync` the initial `add -A` + `commit` of `projects`' bootstrap) pass
+  **`INDEX_WRITE_TIMEOUT_MS`**: the same 5 minutes, but `null` (no deadline) on Windows, where the timeout
+  kill is `TerminateProcess` and git cannot remove `index.lock`; an async caller spells that `null` as an
+  unbounded `timeoutMs`. `renameWorkspace`'s `branch -m` also passes `null`: a kill between deleting the old ref and
   creating the new one leaves the worktree without a branch, and nothing here can recover it. Known gap: a Windows read that refreshes the index (`status`, `diff`) and hits its deadline
   can still leave `index.lock` behind. **A timeout is not an answer, so sync git throws on it by default:**
   `git`/`gitBytes` throw a **`GitTimeoutError`** (`CodedError("GIT_TIMEOUT")`, so error tracking tells a
@@ -41,13 +48,15 @@ ref off the workspace-create critical path.
   **`opts.onTimeout: "return"`** opts out and returns `ok: false`, `failure: "timeout"` — only for a caller
   that must act on the timeout itself or for which any failure is a soft skip: `gitCommitPaths`' staging
   and commit (they must restore the index or inspect HEAD first), `readBlobAt` (optional review context),
-  `workspaces`' `recordWorkspaceHead` (a background activity sample) and `reclaimWorktree`'s
+  `workspaces`' `recordWorkspaceHead` (a background activity sample), `renameWorkspace`'s publication
+  inspection (keeps the branch and reports an unverified state while setting the label), and `reclaimWorktree`'s
   `worktree remove` / `prune` (cleanup that falls back to `rm` + prune). The async runners still return the
   timeout; their fact readers pass it through **`throwOnTimeout(result, action, consequence?)`**. `setSyncGitTimeoutForTests(ms)` shortens the 10s default so hang tests finish
   fast; `undefined` restores it. `gitAsync(cwd, args, opts?)` and
   **`gitAsyncBytes(cwd, args, opts?)`** are the bounded async twins over `subprocess.runBounded`; the latter
   preserves stdout as `Uint8Array`, while stderr remains decoded diagnostics. They keep network-bound ops
-  like `fetch` **and request-path historical reads** off the event loop: this module owns only the
+  like `fetch`, **request-path historical reads** and `projects`' repository bootstrap off the event loop:
+  this module owns only the
   git-shaped 55s budget and stalled/stderr wording, never child-lifetime mechanics. `opts.env` lets a
   caller run prompt-free with its own environment and pins blob diagnostics to English; the captured runners'
   optional `opts.redactStderr` transforms diagnostics before any truncation or timeout wording (clone uses
@@ -108,10 +117,15 @@ ref off the workspace-create critical path.
   `--end-of-options`: the `origin/<b>` shorthand goes through git's disambiguation and can resolve to a
   tag or a local branch of that name, so the call sites would have raced over different objects. "One way"
   is literal — no caller re-spells the `rev-parse` by hand;
-  **`nonInteractiveGitEnv()`** — the default environment both runners spawn under (`git`'s options are only
+  **`nonInteractiveGitEnv(base = process.env)`** — the default environment both runners spawn under (`git`'s options are only
   `raw` and `timeoutMs`; `gitAsync` alone accepts an `opts.env` override, e.g. `pr`'s non-interactive push, which layers its
-  own SSH batch-mode settings): `process.env` plus `GIT_TERMINAL_PROMPT=0`, and **nothing else** by default.
-  It reads no config and rewrites none of the user's ssh setup on its own;
+  own SSH batch-mode settings): the supplied environment plus `GIT_TERMINAL_PROMPT=0` and
+  `GCM_INTERACTIVE=never`. Git's terminal-prompt switch does not disable Git Credential Manager's GUI
+  authentication or account picker; the GCM-specific switch makes background fetches fail when login
+  would require interaction instead of opening repeated dialogs. `never` is recognized by both legacy
+  and current GCM. Cached credential lookup remains enabled, inherited interactive flags are overridden,
+  and the caller's environment is not mutated. It reads no config and rewrites none of the user's SSH setup;
+  interactive commands the user runs in a terminal retain that terminal's own environment;
   **Request-path reads run through `gitAsync`** — `resolveDiffRange` (its `resolvedOriginalOid` too),
   `gitStatus` (its live branch too), `gitDiffFile`, `listCommits`,
   `listBranches`, `prefetchBranch`, `countPushDivergence`, the host's branch-status `published` probe
@@ -126,7 +140,8 @@ ref off the workspace-create critical path.
   — single fast local ref reads), plus `gitUncommittedPaths`, the deliberate lifecycle exception that
   snapshots a TODO work window before the agent can continue past its `in_progress` tool end;
   **`snapshotWorktree(worktreePath)`** → the tree oid of the worktree as git sees it right now (tracked
-  edits and untracked files, ignored files excluded), written through a scratch copy of the index under
+  edits and untracked files, ignored files and untracked `.DS_Store` excluded: `add -u` stages tracked
+  paths, then `add -A` with a `:(exclude,glob)**/.DS_Store` pathspec adds the rest), written through a scratch copy of the index under
   `GIT_INDEX_FILE` so the user's real index, `HEAD`, and reflog never move — the `turns` module's
   before/after fence around an agent run; it returns `null` instead of throwing because a missed
   snapshot only costs a receipt. A file git cannot read is skipped, not fatal: `add --ignore-errors`
@@ -138,8 +153,10 @@ ref off the workspace-create critical path.
   point** ↔ worktree — what the workspace changed *since diverging*, so a base that advanced underneath it
   (a fetch moving `origin/main`, upstream work landing) never surfaces as phantom changes; while the base
   hasn't diverged the merge-base *is* its tip, and a normal nonzero `merge-base` (missing base, unrelated
-  histories, unborn `HEAD`) falls back to the raw ref, keeping the old error surfaces — and keeping the
-  file list ancestry-consistent with `listCommits`' `base..HEAD`; a timeout or launch failure throws
+  histories) falls back to the raw ref, keeping the old error surfaces — and keeping the
+  file list ancestry-consistent with `listCommits`' `base..HEAD`; an **unborn `HEAD`** whose base names no
+  commit (and `uncommitted` on one) diffs from the empty tree instead, add-style like a root commit; a
+  timeout or launch failure throws
   instead of impersonating that semantic outcome. The same distinction keeps a timed-out commit probe
   from becoming `UNKNOWN_COMMIT`, and a timed-out parent probe from becoming a root commit;
   `uncommitted`: `git diff HEAD` + untracked, sides = `HEAD` ↔ worktree; `commit`: `git diff <sha>^ <sha>`, no
@@ -187,28 +204,41 @@ ref off the workspace-create critical path.
   load→verify→write pass, the host's immutable `/blob` URL — addresses it by oid rather than by a ref
   whose meaning a commit can change mid-request;
   `gitStatus(workspaceId, scope?)` — changed files over the range plus untracked (only when the range ends at
-  the worktree), each carrying per-file `added`/`removed` line counts (`git diff --numstat`, its rename-mangled paths resolved
-  via `numstatPath` to match `--name-status`; binary rows dropped; untracked files count their whole
-  content as added only when `fs.classifyBytes` agrees it is text, so invalid UTF-8, NUL-bearing, and
+  the worktree), with tracked statuses and per-file `added`/`removed` line counts read together through
+  one `--raw --numstat -z` diff per range. Both NUL-delimited sections resolve a rename or copy to its
+  destination path; binary changes retain their status and omit counts. Untracked files count their whole
+  content as added only when `fs.classifyBytes` agrees it is text; an untracked symlink counts its
+  target-path bytes, read with `readlink` and charged to the budget, without following the target,
+  matching the diff. Invalid UTF-8, NUL-bearing, and
   magic-typed untracked files omit counts exactly as their `ResourceMeta` does) for the Changes tree's `+/−` badges.
-  Untracked files are read asynchronously, at most 2MB each and 32MB per call in path order; files past
-  either cap omit their count, so a worktree full of unignored output cannot stall the read;
+  Untracked files are read asynchronously in 64 KiB chunks, at most 2MB each and 32MB per call in path
+  order, plus one overflow byte to detect growth after the size check. The total budget charges bytes
+  actually read, including files that grow past a cap; files past either cap omit their count, so a
+  worktree full of unignored output cannot stall the read;
   `gitDiffFile(workspaceId, path, scope?)` → `{ original, modified, originalOid, meta: { original, modified } }` — `originalOid` is the range's resolved immutable start (or `null`) and both
   sides of one file's change for the center diff tab (`original` = the file at the range's start ref, raw,
   empty when absent there —
   untracked/added, a renamed file's new path, or a root commit — degrading to an add-style diff; `modified` =
   the worktree file (empty when deleted) for a range ending there, else the commit's own tree; the path is
-  checked through `fs.resolveWorktreeFile` against lexical escapes, `.git`, and escaping symlinks;
-  historical sides use bounded async `git cat-file blob` with deterministic English diagnostics, so only
-  Git's explicit path-absent result becomes an empty side; trees, commits, gitlinks, ordinary nonzero
-  failures, timeouts and launch failures all throw). **Both sides are read as BYTES and carry a
+  checked through `fs.resolveWorktreeEntry` against lexical escapes, `.git`, and escaping parent links.
+  A worktree symlink contributes its target-path bytes, just like Git's symlink blob, without reading
+  the target; dangling, looping and directory links therefore remain readable changes. Regular files
+  still pass `fs.resolveWorktreeFile` before their contents are read. That read is
+  `readWorktreeEntryBytes` (absent, or replaced by a directory that is not a submodule checkout → `null`),
+  which Git-scoped review anchors reuse so they hash the bytes the diff shows. A historical side does not
+  follow the current leaf; it uses bounded async `git cat-file blob` with deterministic English
+  diagnostics. Only Git's explicit path-absent result, or a tree confirmed by `cat-file -t`
+  (`treeIsAbsent`, which only the diff passes), becomes an empty side. Commits, gitlinks, ordinary nonzero
+  failures, timeouts and launch failures all throw.) **Both sides are read as BYTES and carry a
   `ResourceMeta`** (`fs.resourceMeta` — sha-256, byte length, textness, sniffed mime): a side is decoded
   only when it is text, so a byte-only side travels as `""` plus its metadata and the client fetches the
   bytes over the host's `/files`/`/blob` routes instead of rendering replacement characters. Commit-scope
   sides are read concurrently through `gitAsyncBytes`, retaining byte identity without blocking the event
   loop or spawning a second decoded read; **`gitUncommittedPaths(workspaceId)`** → the synchronous
   tracked + untracked path set reserved for the TODO baseline boundary above, read with NUL delimiters and
-  raw output so legal leading/trailing whitespace (or newlines) in a filename is identity, never trim;
+  raw output so legal leading/trailing whitespace (or newlines) in a filename is identity, never trim.
+  Before the first commit, its tracked comparison uses the repository format's empty tree, matching the
+  uncommitted diff scope, so TODO work windows can capture their baseline in an unborn repository;
   `gitStatus` uses the same NUL-safe path treatment for its tracked/untracked rows; **`listCommits(workspaceId)`** → `{ commits: GitCommit[] }` —
   `git log <diff base>..HEAD`, newest first and capped, one `--format` line per commit whose fields are separated
   by a **NUL byte** and read at **fixed arity** (the leading four positionally, everything after them joined back
@@ -258,10 +288,20 @@ ref off the workspace-create critical path.
   (`symbolic-ref --short HEAD`, unborn-safe; detached → literal `HEAD`), consumed by the `workspaces`
   module for a user-owned workspace's folder-truth `branch`, with **`tryCurrentBranch`** its fallible form
   (`null` when the path is not a readable worktree root, so a refresh never persists an I/O failure as a
-  detach); **`canonicalPath(path)`** — the symlink-resolved form any path compared against git output must
+  detach); **`headBranchAt(worktreePath)`** (`head.ts`) — the checked-out branch read from
+  files with no spawn: `<worktreePath>/.git` is the gitdir, or a gitfile `gitdir: <path>` (relative to the
+  worktree), and that gitdir's own `HEAD` (per-worktree, so `commondir` never matters) reading
+  `ref: refs/heads/<x>` gives `x` (unborn included); a sha or anything else is `null` (detached), and so is
+  a missing or unreadable `.git` in the worktree itself, so an enclosing repo's branch is never answered.
+  A reftable repo writes the stub `ref: refs/heads/.invalid` to every `HEAD`, so that text alone falls back
+  to `git symbolic-ref -q HEAD`, which needs no path compare because discovery
+  stops at the `.git` already found. The gitfile parse mirrors `watch`'s `resolveExternalGitDir` on
+  purpose: the two modules have no sibling edge. Consumed by `workspaces` for managed workspaces;
+  **`canonicalPath(path)`** — the symlink-resolved form any path compared against git output must
   take (git resolves symlinks, a caller's path does not), shared with `workspaces`' worktree-identity
-  checks; `prefetchBranch(projectId, ref)` — best-effort background
-  `git fetch` of a configured remote ref (via `gitAsync`), so a later `createWorkspace` branches off a
+  checks; `prefetchBranch(projectId, ref, signal?)` — best-effort background
+  `git fetch` of a configured remote ref (via `gitAsync`; an aborted `signal` — Stop on `start_workspace`
+  — kills it), so a later `createWorkspace` branches off a
   fresh tip without the network round-trip on its critical path (local/unknown ref or offline → no-op).
   Its ref is
   **wire-supplied and passes the same `isSafeRef` gate `createWorkspace` uses** before it reaches git:
@@ -283,9 +323,11 @@ ref off the workspace-create critical path.
   base-side anchor's text fragment through it);
   **`readBlobBytesAt(worktreePath, ref, path)`** → the same read kept **byte-exact** (`Uint8Array`) and
   synchronous solely for `reviews`' snapshot pass; **`readBlobBytesAtAsync`** is the bounded request-path
-  primitive used by `changes`, whose reads must be whole to be hashed. Both run `git cat-file blob`, return `null`
-  only for Git's explicit path-absent diagnostic, and throw for a non-blob object or every other failure;
-  timeout/launch can therefore never masquerade as absence. **`readBlobStreamAtAsync`** is the same read
+  primitive used by `changes`, whose reads must be whole to be hashed. Both run `git cat-file blob`. They
+  return `null` only for Git's explicit path-absent diagnostic and throw for a non-blob object and for
+  every other failure, so timeout/launch can never masquerade as absence. The exception is a tree read
+  with `readBlobBytesAtAsync`'s `treeIsAbsent`, which only `gitDiffFile` passes: it returns `null` once
+  `cat-file -t` confirms a tree. **`readBlobStreamAtAsync`** is the same read
   for the host's `/blob` route, which must not hold a blob in memory: it awaits only the first
   `CONTENT_SNIFF_BYTES` (the `head` the route classifies) and hands the rest over as a `body` stream
   that re-emits the head and then relays `git cat-file`'s stdout as it arrives — absence and failure are
@@ -351,27 +393,37 @@ ref off the workspace-create critical path.
   `null`. Returning the canonical sha lets the adopted-commit review resolver reject an abbreviated /
   non-canonical id, and the shared cap guarantees it never accepts a commit past the newest
   `COMMIT_LIST_MAX` — for which no adopted item is ever emitted. Kept in lock-step with `listCommits`.
-  **`ignoredPaths(worktreePath, paths)`** → the subset git ignores (`git -c core.quotePath=false
-  check-ignore -- <paths>`, arguments chunked under 24k chars for Windows' command-line limit; tracked files
-  never count, and a path inside an ignored folder does). The host uses it to mark `fs.readDir` nodes
-  `gitignored`, so the Files tree can dim them. It never throws: a non-repository, a failure or a timeout
-  reports nothing. Names git must C-quote (a `"`, `\` or control character) are never reported, because
-  `check-ignore -z` needs stdin, which the bounded runners do not offer.
+  **`ignoredPaths(worktreePath, paths)`** → the subset git ignores (tracked files never count, and a path
+  inside an ignored folder does). Every path is passed as `./<path>`, so `:!x` is never read as pathspec
+  magic, which would fail the run (`check-ignore` refuses `--literal-pathspecs`). One `--no-index` run
+  reads every path from `--stdin -z`; only its matches get the index check, which takes them as arguments
+  (one index pass per run, about 3× faster than `--stdin`, which rescans the index per path) in batches
+  of at most 512 paths and 24,000 characters, four at a time, each with its own 10 s deadline. That
+  check's output C-quotes a name with a `"`, `\` or control character (`-z` needs `--stdin`), so each
+  line is unquoted before use. A sparse checkout skips the `--no-index` run, which doesn't read a
+  `.gitignore` that exists only in the index (skip-worktree); its mark is `info/sparse-checkout` in the
+  worktree's git dir, which `git sparse-checkout disable` leaves behind, costing only speed. The host uses
+  it to mark `fs.readDir` nodes `gitignored`, so the Files tree can dim them. It never throws: a non-repository, a failure or a
+  timeout adds only what git printed before it stopped, so a path git refuses (inside a submodule, beyond
+  a symlink) drops its whole index batch. Known limit: the index check still reads glob characters, so
+  `a*` is not reported while a tracked `ab` exists.
 - **Public surface (barrel):** `git`, `gitAsync`, `gitAsyncBytes`, `gitAsyncStream`, `gitRunHook`, `nonInteractiveGitEnv`, `SLOW_GIT_TIMEOUT_MS`, `INDEX_WRITE_TIMEOUT_MS`, `throwOnTimeout`,
   `setSyncGitTimeoutForTests`,
   `remoteRefOid`, `remoteRefOidAsync`, `remoteTrackingRef`, `gitStatus`,
-  `gitUncommittedPaths`, `gitDiffFile`,
+  `gitUncommittedPaths`, `gitDiffFile`, `readWorktreeEntryBytes`,
   `readBlobAt`, `readBlobBytesAt`, `readBlobBytesAtAsync`, `readBlobStreamAtAsync`, `readBlobSizeAtAsync`,
   `readPathModeAtAsync`, `readCommitSubject`, `commitsAheadOf`, `originUrls`, `countPushTargetDivergence`,
   `PushTargetStatus`,
-  `gitCommitPaths`, `gitHeadSha`, `headShaAt`, `listCommits`, `listCommitsSince`,
+  `gitCommitPaths`, `gitHeadSha`, `headShaAt`, `headBranchAt`, `listCommits`,
+  `listCommitsSince`,
   `resolveDiffRange`, `changedFileArgs`, `diffBaseRef`, `resolveCommitOid`, `DiffRange`, `isSafeRef`,
   `assertSafeRef`, `listBranches`, `resolveDefaultBranch`, `tryCurrentBranch`, `currentBranch`,
   `canonicalPath`, `resolveListedCommit`, `prefetchBranch`, `countPushDivergence`, `listRemotes`, `remoteNameOf`,
   `snapshotWorktree`, `ignoredPaths`.
 - **Allowed deps:** `persistence` (workspace + project lookup), `log`; `fs` (`resourceMeta`/`decodeText` —
   the one content classification, so a diff side's metadata cannot disagree with `fs.readFile`'s);
-  `contracts` (`Git*`/`BranchList`/`ResourceMeta` types);
+  `contracts` (`Git*`/`BranchList`/`ResourceMeta` types, and `SLOW_GIT_TIMEOUT_MS`, defined there so a client can
+  outwait it and re-exported here);
   `subprocess` (`runBounded`, the bounded child behind both async runners);
   `@thinkrail/shared/codedError` (naming a failure for the wire); `@thinkrail/shared/spawn`
   (`spawnSyncCaptured` / `spawnSyncCapturedBytes`, the sync runners with `windowsHide`).
@@ -386,14 +438,16 @@ ref off the workspace-create critical path.
   rebase or reset can rewrite history out from under a selection; the object is still there, and showing its
   diff is *more* useful than silently resetting the user to "All changes". Which commits are *offered* is the
   scope menu's job (`listCommits`), not the read's — so no read pays for a `merge-base --is-ancestor` pair.
-- **A failed read is an error, never "no changes".** `gitStatus` (and its `--numstat` pass) honours the exit
+- **A failed read is an error, never "no changes".** `gitStatus` honours the combined diff's exit
   code: a diff that could not run throws, so the panel keeps its last good list and says the refresh failed
   instead of rendering an empty change set. The `workspaces` module's `diffStats` follows the same rule from
   the other end — it returns *no* stats (and logs why) rather than a fabricated `+0 −0`. A review surface that
   calls a dirty worktree clean is the worst failure this product can have.
 - `gitStatus` reports the **live** current branch for a user-owned (`kind: "default" | "external"`)
-  workspace (its branch moves out-of-band — a terminal `git checkout` — and the persisted snapshot
-  self-heals only at list time; the Changes header must not lag).
+  workspace, whose branch moves out-of-band (a terminal `git checkout`) and the Changes header must not lag.
+  A managed workspace's branch moves out-of-band too; `gitStatus` deliberately reports its **stored**
+  branch, which converges through `workspaces`' `syncWorkspaceBranch` (repo-metadata nudge, list, rename,
+  push), so between a terminal switch and that nudge the header may show the old branch.
 - **A network git call is bounded by us, not talked out of waiting.** A `fetch` whose remote wants a
   passphrase blocks on `/dev/tty` forever, and the only thing that ever ended that wait was the *client's*
   60s request timeout (`transport.ts` `DEFAULT_TIMEOUT_MS`, not overridden for `workspace.create`) — which

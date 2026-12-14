@@ -35,18 +35,15 @@ native-toolchain environment through its otherwise strict task environment.
 
 ## Native build constraints
 
-Electrobun uses its official explicit devkit-root and Hutch-binary inputs. The exact core, paired Hutch,
-and build-time Cottontail are fetched by hash; its managed Bun cache is seeded from the same Nix Bun
-used by the CLI. The desktop pre-build hook consumes the shared web artifact instead of rebuilding it.
+Electrobun uses its official explicit devkit-root and Hutch-binary inputs. The exact core and paired
+Hutch are fetched by hash. Hutch runs build helpers under Bun and its managed cache is seeded from the
+same Nix Bun used by the CLI, so no Cottontail loader is needed. The desktop pre-build hook consumes
+the shared web artifact instead of rebuilding it.
 The build-only `hutch.config.ts` (solely a package-manager choice) is omitted in the sandbox, where npm
 dependencies are already installed: Hutch's config-loader temporary-directory trust check rejects the
 sandbox's nobody-owned root. No security checks are disabled. Remove the omission when upstream accepts
 that sandbox layout or no longer needs a separate config loader for a package-manager choice.
 
-Patchelf of the pinned non-PIE Cottontail executable crashes in the dynamic loader before main. Its
-wrapper instead runs the unmodified executable through a colocated Nix loader, preserving executable-
-relative bytecode and ICU discovery. Only its shared-library sidecars are patched. Remove this wrapper
-when the pinned release survives ordinary interpreter/RPATH patching and evaluates JavaScript.
 CEF's process helper is not used or patched: the application uses the system WebKit renderer.
 
 The shell uses nixpkgs' native browser packaging with source overrides for the repository's exact
