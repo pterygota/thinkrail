@@ -16,10 +16,10 @@ import {
 const REVIEWED_ARGV = [
 	"--version",
 	"status",
-	"quota --json",
-	"add pi",
-	"remove pi",
-	"proxy start --ensure-updated",
+	"limit --json",
+	"agents add pi",
+	"agents remove pi",
+	"gateway start --ensure-updated",
 	"login",
 	"update --install",
 ];
@@ -52,7 +52,7 @@ export function assertOnlyReviewedArgv(): void {
 }
 
 export function runCentralOnHost(...argv: string[]): void {
-	execFileSync(join(E2E_FAKE_BIN_DIR, "central"), argv, {
+	execFileSync(join(E2E_FAKE_BIN_DIR, "air"), argv, {
 		env: {
 			PATH: hermeticE2ePath(E2E_FAKE_BIN_DIR),
 			HOME: E2E_HOME_DIR,
@@ -65,8 +65,8 @@ export function runCentralOnHost(...argv: string[]): void {
 }
 
 export function setCentralInstalled(installed: boolean): void {
-	const live = join(E2E_FAKE_BIN_DIR, "central");
-	const hidden = join(E2E_FAKE_BIN_DIR, "central.uninstalled");
+	const live = join(E2E_FAKE_BIN_DIR, "air");
+	const hidden = join(E2E_FAKE_BIN_DIR, "air.uninstalled");
 	if (installed === existsSync(live)) return;
 	execFileSync("mv", [installed ? hidden : live, installed ? live : hidden]);
 }

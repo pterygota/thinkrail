@@ -35,7 +35,7 @@ export function executableOnPath(
 		.find(existsSync);
 }
 
-const FAKED_TOOLS = ["pi", "central", "code"];
+const FAKED_TOOLS = ["pi", "air", "code"];
 
 function windowsSystemPath(env: NodeJS.ProcessEnv): string {
 	const git = findOnPath("git.exe", env);
