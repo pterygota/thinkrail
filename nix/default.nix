@@ -58,13 +58,25 @@ let
     cp -r ${web}/. apps/web/dist/
   '';
   desktopLibraries = toolchain.runtimeLibraries;
+  desktopMediaPlugins = with pkgs; [
+    pipewire
+    gst_all_1.gstreamer
+    gst_all_1.gst-plugins-base
+    gst_all_1.gst-plugins-good
+    gst_all_1.gst-plugins-bad
+  ];
   desktopTools = [
     pkgs.libnotify
     pkgs.zenity
   ];
 in
 {
-  inherit toolchain desktopLibraries desktopTools;
+  inherit
+    toolchain
+    desktopLibraries
+    desktopMediaPlugins
+    desktopTools
+    ;
   thinkrail-cli = pkgs.stdenvNoCC.mkDerivation (
     common
     // {
@@ -95,7 +107,7 @@ in
         pkgs.autoPatchelfHook
         pkgs.wrapGAppsHook3
       ];
-      buildInputs = desktopLibraries;
+      buildInputs = desktopLibraries ++ desktopMediaPlugins;
       dontWrapGApps = true;
       buildPhase = ''
         runHook preBuild

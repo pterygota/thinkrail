@@ -51,6 +51,9 @@
           ]
           ++ packages.desktopTools;
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath packages.desktopLibraries;
+          GST_PLUGIN_SYSTEM_PATH_1_0 =
+            pkgs.lib.makeSearchPathOutput "out" "lib/gstreamer-1.0"
+              packages.desktopMediaPlugins;
           PLAYWRIGHT_BROWSERS_PATH = import ./nix/browsers.nix { inherit pkgs; };
           PLAYWRIGHT_HOST_PLATFORM_OVERRIDE = "ubuntu-24.04";
           LOCALE_ARCHIVE = "${pkgs.glibcLocales}/lib/locale/locale-archive";
