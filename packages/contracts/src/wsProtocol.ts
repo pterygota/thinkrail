@@ -596,6 +596,7 @@ export const WS_METHODS = {
 	sessionDisableServerFallback: "session.disableServerFallback",
 	sessionSetThinkingLevel: "session.setThinkingLevel",
 	sessionCompact: "session.compact",
+	sessionVoiceFocus: "session.voiceFocus",
 	sessionGetStats: "session.getStats",
 	sessionGetContextBreakdown: "session.getContextBreakdown",
 	sessionGetCommands: "session.getCommands",
@@ -1466,6 +1467,10 @@ export interface WsMethodMap {
 	"session.disableServerFallback": { params: { sessionId: string }; result: WireModel };
 	"session.setThinkingLevel": { params: { sessionId: string; level: ThinkingLevel }; result: Ack };
 	"session.compact": { params: { sessionId: string; instructions?: string }; result: Ack };
+	"session.voiceFocus": {
+		params: { sessionId: string; focused: boolean; background?: boolean };
+		result: Ack;
+	};
 	"session.getStats": { params: { sessionId: string }; result: SessionStats };
 	"session.getContextBreakdown": { params: { sessionId: string }; result: ContextBreakdown };
 	"session.getCommands": { params: { sessionId: string }; result: SlashCommandInfo[] };

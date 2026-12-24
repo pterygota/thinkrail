@@ -407,6 +407,7 @@ import {
 	releaseItemFix,
 	reviewDeliveryFailure,
 } from "./todoReview";
+import { voiceFocus } from "./voiceHost";
 
 const log = logger("host");
 
@@ -1640,6 +1641,7 @@ const handlers: WsHandlers = {
 		await compactSession(p.sessionId, p.instructions);
 		return { ok: true } as const;
 	},
+	"session.voiceFocus": (params, ctx) => voiceFocus(ctx.clientKey, params),
 	"session.getStats": (params) => getSessionStats(params.sessionId),
 	"session.getContextBreakdown": (params) => getContextBreakdown(params.sessionId),
 	"session.getCommands": (params) => getSessionCommands(params.sessionId),

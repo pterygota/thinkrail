@@ -1009,3 +1009,7 @@ test("settling past attention and coordinated read/unread overrides are pinned t
 	expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(148);
 	expect(WORKSPACE_SETTLE_ATTENTION_PROTOCOL_VERSION).toBe(148);
 });
+
+test("voice focus exposes the session.voiceFocus method", () => {
+	expect(WS_METHODS.sessionVoiceFocus).toBe("session.voiceFocus");
+});

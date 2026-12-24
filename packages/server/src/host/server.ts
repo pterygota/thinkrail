@@ -275,6 +275,7 @@ import {
 } from "./terminalSend";
 import { titleToolHost } from "./titleTool";
 import { markClientStale, reconcilePendingReviewsOnBoot } from "./todoReview";
+import { releaseVoiceClient } from "./voiceHost";
 import { workspaceToolsHost } from "./workspaceTools";
 
 export interface CreateServerOptions {
@@ -716,6 +717,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<R
 				if (stopping) return;
 				if (sockets.get(clientKey) === ws) {
 					sockets.delete(clientKey);
+					releaseVoiceClient(clientKey);
 					terminalBackpressured.delete(clientKey);
 					hostSearch().cancelText(clientKey);
 				}

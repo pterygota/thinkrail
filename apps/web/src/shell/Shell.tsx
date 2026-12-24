@@ -92,6 +92,7 @@ import { hasNativeShortcuts, readSettingsShortcutLabel } from "./useAppShortcuts
 import { useCollapsibleRegion } from "./useCollapsibleRegion";
 import { useGlobalHotkeys } from "./useGlobalHotkeys";
 import { useNativeWindowControls } from "./useNativeWindowControls";
+import { useVoiceFocus } from "./voiceFocus";
 import { WorkspaceWorkbench } from "./WorkspaceWorkbench";
 import { runActiveTabAction } from "./workbenchCommands";
 
@@ -119,6 +120,7 @@ function ShellLayout() {
 	const t = useT();
 	useLocalLayoutState();
 	useAttentionNotifications();
+	useVoiceFocus();
 	useSettledRemovalNotice();
 	useContinuations();
 	const status = useAppStore((s) => s.status);
