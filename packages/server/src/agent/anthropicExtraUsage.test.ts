@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type Credential, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { createFauxCore } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
-import type { ExtUiRequest, WireModel } from "@thinkrail/contracts";
+import type { ExtUiRequest, SessionEventPayload, WireModel } from "@thinkrail/contracts";
 import {
 	createSession,
 	disposeAllSessions,
@@ -13,6 +13,7 @@ import {
 	recheckAnthropicExtraUsage,
 	setSessionManagerFactory,
 	setSessionModel,
+	setSessionPublisher,
 	toWireModel,
 } from "./agentSessionManager";
 import {
@@ -248,11 +249,29 @@ describe("session extra-usage notice", () => {
 		await settle();
 		expect(notices).toEqual([]);
 
-		await promptSession(sessionId, "/to-anthropic");
-		await settle();
+		const published: Array<{ payload: SessionEventPayload; workspaceId: string }> = [];
+		setSessionPublisher((payload, workspaceId) => {
+			published.push({ payload, workspaceId });
+		});
+		try {
+			await promptSession(sessionId, "/to-anthropic");
+			await settle();
+		} finally {
+			setSessionPublisher(() => {});
+		}
 		expect(notices).toEqual([
 			expect.objectContaining({ sessionId, notice: "anthropicExtraUsage" }),
 		]);
+		expect(published).toContainEqual({
+			workspaceId: "ws",
+			payload: {
+				sessionId,
+				event: {
+					type: "model_changed",
+					model: expect.objectContaining({ provider: target.provider, id: target.id }),
+				},
+			},
+		});
 	});
 
 	test("stays quiet for a normal Anthropic API key", async () => {

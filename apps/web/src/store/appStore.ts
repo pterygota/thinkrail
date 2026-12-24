@@ -843,6 +843,7 @@ function invalidatesSessionStats(event: PiEvent): boolean {
 		event.type === "message_end" ||
 		event.type === "compaction_end" ||
 		event.type === "agent_settled" ||
+		event.type === "model_changed" ||
 		(event.type === "entry_appended" && STATS_ENTRY_TYPES.has(event.entryType))
 	);
 }
@@ -1103,6 +1104,8 @@ export function reduceSessionEvent(rt: SessionRuntime, event: PiEvent): SessionR
 			return appendRetryTurn(rt, "summarization", event);
 		case "summarization_retry_finished":
 			return clearRetryTurns(rt, "summarization");
+		case "model_changed":
+			return { ...rt, model: event.model };
 		case "thinking_level_changed":
 			return { ...rt, thinkingLevel: event.level };
 		default:

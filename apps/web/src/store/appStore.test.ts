@@ -482,6 +482,24 @@ test("a settled model switch invalidates the chat's stats like a usage boundary,
 	const before = rt("a").statsRefreshTick;
 	store.invalidateSessionStats("a");
 	expect(rt("a").statsRefreshTick).toBe(before + 1);
+	store.handlePiEvent(
+		{
+			type: "model_changed",
+			model: {
+				id: "gemini-4-neon",
+				name: "Gemini 4 Neon",
+				provider: "opencode",
+				contextWindow: 1_000_000,
+				reasoning: true,
+				thinkingLevels: ["off", "low", "medium", "high"],
+				cost: { input: 0, output: 0 },
+				input: ["text"],
+			},
+		},
+		"a",
+	);
+	expect(rt("a").model).toMatchObject({ provider: "opencode", id: "gemini-4-neon" });
+	expect(rt("a").statsRefreshTick).toBe(before + 2);
 	const sessions = useAppStore.getState().sessions;
 	store.invalidateSessionStats("missing");
 	expect(useAppStore.getState().sessions).toBe(sessions);

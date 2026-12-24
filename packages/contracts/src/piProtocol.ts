@@ -143,6 +143,7 @@ export type PiEvent =
 	| { type: "compaction_start"; reason: "manual" | "threshold" | "overflow" }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "entry_appended"; entryType: string }
+	| { type: "model_changed"; model: WireModel }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	| {
 			type: "compaction_end";

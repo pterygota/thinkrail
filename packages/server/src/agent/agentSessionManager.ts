@@ -3676,9 +3676,18 @@ export async function disableSessionServerFallback(sessionId: string): Promise<W
 
 function extraUsageModelSelectExtension(sessionId: string): ExtensionFactory {
 	return (pi) => {
-		pi.on("model_select", () => {
+		pi.on("model_select", (event) => {
 			const entry = sessions.get(sessionId);
-			if (entry) void warnAnthropicExtraUsage(entry);
+			if (!entry || entry.disposed) return;
+			entry.unavailableModel = undefined;
+			publish(
+				{
+					sessionId,
+					event: { type: "model_changed", model: sessionWireModel(event.model, entry.generation) },
+				},
+				entry.workspaceId,
+			);
+			void warnAnthropicExtraUsage(entry);
 		});
 	};
 }
