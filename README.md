@@ -165,6 +165,57 @@ If you prefer a manual install, download a binary and the `SHA256SUMS` from the 
 
 </details>
 
+### Nix (x86_64-linux)
+
+From a checkout with Nix flakes enabled:
+
+```bash
+nix run .#thinkrail-desktop          # native app (also the default package)
+nix run .#thinkrail-cli -- --no-open # browser host; prints its URL
+```
+
+Use `nix build .#thinkrail-desktop` or `nix build .#thinkrail-cli` to build without launching. These are
+source builds with development identity, not the signed release installers. Manage updates and removal
+through Nix; do not use `thinkrail update` or `thinkrail uninstall` for a Nix installation. Both launchers
+keep app data in the usual `~/.thinkrail` location. For the development shell, see
+[Contributing](CONTRIBUTING.md#nix-development-x86_64-linux).
+
+#### Home Manager
+
+Add ThinkRail to your flake inputs (replace `OWNER` with the owner of the repository you use):
+
+```nix
+inputs.thinkrail.url = "github:OWNER/thinkrail";
+```
+
+Import the module in your Home Manager configuration, with `inputs` in scope:
+
+```nix
+{ inputs, pkgs, ... }:
+{
+  imports = [ inputs.thinkrail.homeManagerModules.default ];
+  programs.thinkrail = {
+    enable = true; # installs the desktop app
+    cli.enable = true; # also install the thinkrail browser launcher
+    extraPackages = [ pkgs.gh pkgs.fd ];
+    # cli.host = "localhost";
+    # cli.port = 24242;
+    # dataDir = "/home/alice/.local/state/thinkrail";
+    # themes.midnight = ./midnight.theme.json;
+    # disableAdditionalAnalytics = true;
+  };
+}
+```
+
+For CLI only, set `desktop.enable = false` and `cli.enable = true`. Override either package with
+`desktop.package` or `cli.package`. Extra tools and environment overrides apply only to the launchers
+and their children. `--host` and `--port` override the CLI defaults. Nothing starts at login.
+
+Home Manager links each theme into `<dataDir>/themes/` (by default `~/.thinkrail/themes/`); use a
+data directory inside your home for managed themes. ThinkRail keeps its settings writable and reads
+your existing Pi configuration. Run one launcher at a time per data directory: independent hosts
+can overwrite one another's changes.
+
 ### Platform notes
 
 | Platform | Desktop | CLI |

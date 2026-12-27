@@ -157,6 +157,13 @@ the selected API, preserves a handwritten `input: ["text", "image"]` declaration
 attachment as Responses `input_image` content; no external provider tokens are spent. An older
 advertised host version hides the choice and receives the legacy save payload.
 
+## Nix development environment
+
+On POSIX, `THINKRAIL_E2E_SYSTEM_PATH` optionally replaces the fixed OS-tool directories in the hermetic
+host PATH. The Nix shell provides a curated store-only set of Git and shell utilities. Fake tools still
+come first; explicit directories get the same check for real `air`, `pi` and `code` as on Windows.
+The shell supplies Nix-patched headless Chromium and WebKit at the repository's Playwright revisions.
+
 ## Repository cloning
 
 `clone-project.spec.ts` clones disposable local `file:` repositories through the Welcome and rail menus,

@@ -37,13 +37,17 @@ export function executableOnPath(
 
 const FAKED_TOOLS = ["pi", "air", "code"];
 
-export function hermeticE2ePath(fakeBinDir: string, env: NodeJS.ProcessEnv = process.env): string {
-	if (process.platform !== "win32")
-		return [fakeBinDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
+function windowsSystemPath(env: NodeJS.ProcessEnv): string {
 	const git = findOnPath("git.exe", env);
 	if (!git) throw new Error("git executable not found for the e2e host");
 	const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? "C:\\Windows";
-	const ambient = [dirname(git), join(systemRoot, "System32"), systemRoot].join(delimiter);
+	return [dirname(git), join(systemRoot, "System32"), systemRoot].join(delimiter);
+}
+
+export function hermeticE2ePath(fakeBinDir: string, env: NodeJS.ProcessEnv = process.env): string {
+	const ambient =
+		process.platform === "win32" ? windowsSystemPath(env) : env.THINKRAIL_E2E_SYSTEM_PATH;
+	if (!ambient) return [fakeBinDir, "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
 	for (const tool of FAKED_TOOLS) {
 		const real = executableOnPath(ambient, tool, env);
 		if (real) throw new Error(`e2e host PATH would expose a real ${tool}: ${real}`);
